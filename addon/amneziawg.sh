@@ -4,7 +4,7 @@
 # Userspace amneziawg-go, per-device policy routing, GeoIP/GeoSite
 # =============================================================
 
-AWG_VERSION="1.5.3003"
+AWG_VERSION="1.5.3401"
 ADDON_DIR="/jffs/addons/amneziawg"
 AWG_DIR="/opt/amneziawg"
 CONF="$AWG_DIR/awg0.conf"
@@ -87,12 +87,22 @@ GEODYN_STASH="/tmp/.awg_geodyn_stash"           # DNS-learned entries of the geo
 GEODYN_BORN="/tmp/.awg_geodyn_born"             # geo_cfg_sig under which the live sets' DNS-learned entries began accumulating — a stop parks them only while it still matches
 GEODYN_STASH_TTL=3600                           # a stash older than this is ignored: a VPN that stayed off for hours starts clean
 GEODYN_STASH_MAX=30000                          # entries kept (about 1.2 MB of tmpfs, i.e. RAM)
+EXC_DROP="/tmp/.awg_exc_drop"                   # exclusion sets a name has just left: their DNS-learned entries go once dnsmasq has the new rules (exc_forget)
 PROBE_STATE="/tmp/.awg_probe_state"             # how the running tunnel last proved itself: probe (ICMP) | tcp (HTTPS connect) | handshake (nothing answered through it)
 TCPMSS_IN_STATE="/tmp/.awg_mss_in"               # the MSS value our "-i awg0 … --set-mss" rule was installed with (see tcpmss_in_assert): teardown removes exactly that one
 SCRIPT_NAME="amneziawg"
 RT_TABLE=300
 AWG_CHAIN="AWG"
 AWG_PRIO_CHAIN="AWG_PRIO"   # priority-over-xray chain, hooked FIRST in mangle PREROUTING
+RTC_CHAIN="AWG_RTC"         # WebRTC leak protection: the UDP of Geo devices is looked at for STUN here
+RTC_STATE="/tmp/.awg_webrtc"   # "<vpn|block> <u32|string> <iptables used> [no-jump] [no-xray] [no-ipv6]" as installed (the last words = what is missing, webrtc_gap), or "<vpn|block> <nomatch|error>" when it could not be; absent = off
+# The block lists (awg_blk_*, see "Blocking"). In code "blackhole" is the kill-switch's route, so: "blk".
+BLK_SET="awg_blk"              # addresses to refuse
+BLK_ALLOW_SET="awg_blk_x"      # addresses never to refuse: the user's "Never block" ones and every private range
+BLK_CHAIN="AWG_BLK"            # filter: refuses; the one jump to it stands in FORWARD above every ACCEPT
+BLK_JUMP="! -o br+ -m set --match-set $BLK_SET dst -j $BLK_CHAIN"   # expanded unquoted
+BLK_ON="/tmp/.awg_blk_on"      # exists while the chain is (meant to be) installed
+BLK_STATE="/tmp/.awg_block"    # "<names in force> <left out by the limit> <limit> <bare zones> <malformed> <lists with nothing on the drive> <addresses: ok|error|-> <names: ok|error|->"; absent = nothing is blocked
 LOCKDIR="/tmp/.awg_lock"
 # Per-instance daemon telemetry files. Variables (not literals) so the SERVER role script
 # (amneziawg_server.sh), which sources this file in lib mode and overrides IFACE/LOCKDIR/
@@ -1079,9 +1089,13 @@ geo_ids(){
 
 # custom_settings key for a policy field. id 1 -> legacy unsuffixed key.
 # suffix: v2fly v2fly_ip custom_domains custom_ips custom_files custom_urls antifilter_lists
+# The id "blk" stands for the block lists: they are downloaded, extracted and pruned like a
+# policy's (v2fly, v2fly_ip, custom_urls), but they are no policy and geo_ids never names them.
 geo_key(){
     local id="$1" suf="$2"
-    if [ "$suf" = antifilter_lists ]; then
+    if [ "$id" = blk ]; then
+        [ "$suf" = custom_urls ] && echo "awg_blk_urls" || echo "awg_blk_${suf}"
+    elif [ "$suf" = antifilter_lists ]; then
         [ "$id" = 1 ] && echo "awg_antifilter_lists" || echo "awg_antifilter_${id}_lists"
     else
         [ "$id" = 1 ] && echo "awg_geo_${suf}" || echo "awg_geo_${id}_${suf}"
@@ -1158,14 +1172,14 @@ any_exclude_mode(){
 # policies; load/dnsmasq operate per policy. Per-policy CONTENT (pasted GeoCustom files, custom
 # domains) can differ between same-named tabs, so those files are namespaced "_p<id>_".
 
-# Union (dedup, space-separated) of GeoIP services selected across ALL policies.
-geo_union_geoip(){ local id; for id in $(geo_ids); do selected_geoip "$id"; done | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' '; }
+# Union (dedup, space-separated) of GeoIP services selected across ALL policies and the block lists.
+geo_union_geoip(){ local id; for id in $(geo_ids) blk; do selected_geoip "$id"; done | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' '; }
 # Union of antifilter list keys across all policies.
 geo_union_antifilter(){ local id; for id in $(geo_ids); do selected_antifilter "$id"; done | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' '; }
-# Union of GeoSite categories across all policies.
+# Union of GeoSite categories across all policies and the block lists.
 # '!' is part of real category names (geolocation-!cn, category-ai-!cn — the page offers them):
 # stripping it (1.2.0-1.5.26) silently selected the China-only twin (geolocation-cn) or nothing.
-geo_union_geosite(){ local id; for id in $(geo_ids); do get_setting "$(geo_key "$id" v2fly)" | tr ',' ' '; done | tr ' ' '\n' | sed 's/[^A-Za-z0-9_.!-]//g' | grep -v '^$' | sort -u | tr '\n' ' '; }
+geo_union_geosite(){ local id; for id in $(geo_ids) blk; do get_setting "$(geo_key "$id" v2fly)" | tr ',' ' '; done | tr ' ' '\n' | sed 's/[^A-Za-z0-9_.!-]//g' | grep -v '^$' | sort -u | tr '\n' ' '; }
 # Decoded URL list of policy <id>'s channel <kind> (inc=custom_urls, exc=exc_urls), as stored. A
 # value the firmware cut (setting_is_cut) loses its last, partial URL — fetching "https://raw.gith"
 # could only fail and then sit in the 6h back-off forever. Run b64d_init in the caller first.
@@ -1176,13 +1190,13 @@ policy_urls(){
     if setting_is_cut "$k" "$v"; then { printf '%s' "$v" | b64d; echo; } | sed '$d'; else printf '%s' "$v" | b64d; fi
     printf '\n'
 }
-# Union of ALL policies' URLs across both channels (custom_urls + exc_urls), decoded, one valid
-# http(s) URL per line, deduped — every URL (include or exclusion) is fetched once into the
-# shared userurl_<hash> pool.
+# Union of ALL policies' URLs across both channels (custom_urls + exc_urls) and of the block lists,
+# decoded, one valid http(s) URL per line, deduped — every URL is fetched once into the shared
+# userurl_<hash> pool.
 geo_union_urls(){
     local id
     b64d_init
-    for id in $(geo_ids); do
+    for id in $(geo_ids) blk; do
         policy_urls "$id" inc
         policy_urls "$id" exc
     done | tr ' \t\r' '\n\n\n' | grep -E '^https?://' | sort -u
@@ -1307,7 +1321,7 @@ destroy_owned_sets(){
         ipset flush "$s" 2>/dev/null
         ipset destroy "$s" 2>/dev/null
     done < "$OWNED_SETS"
-    rm -f "$OWNED_SETS"
+    rm -f "$OWNED_SETS" "$EXC_DROP" "$EXC_DROP.run"
 }
 # May we load into / route via policy <id>'s set ($2)? id 1 = the base set, which MAY be a
 # shared set created by another tool (documented behavior) — allowed. id>=2 names are derived
@@ -1807,6 +1821,13 @@ release_lock(){
     rm -rf "$LOCKDIR"
 }
 
+# Is ANOTHER operation at work right now? Our own lock does not count, nor does that of a dead holder.
+lock_held(){
+    local _p=""
+    { read -r _p < "$LOCKDIR/pid"; } 2>/dev/null
+    [ -n "$_p" ] && [ "$_p" != "$AWG_LOCK_PID" ] && kill -0 "$_p" 2>/dev/null
+}
+
 human_size(){
     local bytes=${1:-0}
     if [ "$bytes" -ge 1073741824 ] 2>/dev/null; then
@@ -2065,15 +2086,16 @@ download_geosite(){
 prune_custom_urls(){
     local sel f fkey u
     sel=" $(geo_union_urls | while read -r u; do u=$(echo "$u" | tr -d ' \r'); [ -z "$u" ] && continue; url_key "$u"; done | tr '\n' ' ') "
-    for f in "$GEO_DIR"/domains/userurl_*.txt "$GEO_DIR"/geoip/userurl_*.cidr; do
+    for f in "$GEO_DIR"/domains/userurl_*.txt "$GEO_DIR"/domains/userurl_*.exc "$GEO_DIR"/geoip/userurl_*.cidr; do
         [ -f "$f" ] || continue
-        fkey=$(basename "$f"); fkey=${fkey#userurl_}; fkey=${fkey%.txt}; fkey=${fkey%.cidr}
+        fkey=$(basename "$f"); fkey=${fkey#userurl_}; fkey=${fkey%.*}
         case "$sel" in *" $fkey "*) ;; *) rm -f "$f" ;; esac
     done
 }
 
 # Download the UNION of every policy's URL sources into the shared pool (one fetch per unique
-# URL). Each is classified into domains/userurl_<key>.txt + geoip/userurl_<key>.cidr,
+# URL). Each is classified into domains/userurl_<key>.txt + geoip/userurl_<key>.cidr (and .exc: the
+# exceptions an ad-blocker's list makes for itself, read by the block lists only),
 # key = first 16 hex of sha256(URL). Same URL in two policies => one download/file.
 # The download is classified into temp files first and only replaces the previous copy when it
 # yields usable entries: an HTML page (a github.com/…/blob/… link instead of the raw file, a
@@ -2097,13 +2119,13 @@ download_custom_urls(){
             continue
         fi
         tmp="$GEO_DIR/.url_${key}.tmp"
-        rm -f "$tmp.d" "$tmp.c"
+        rm -f "$tmp.d" "$tmp.c" "$tmp.x"
         prev="No previous copy to fall back on"
         { [ -f "$GEO_DIR/domains/userurl_${key}.txt" ] || [ -f "$GEO_DIR/geoip/userurl_${key}.cidr" ]; } && prev="Previous copy kept"
         # "missing" (ensure_geo after an Apply): only URLs with no copy yet and not in their 6h
         # back-off — log_url_backoff has just told the user they are paused.
         if [ "$mode" = missing ]; then
-            [ "$prev" = "Previous copy kept" ] && continue
+            [ "$prev" = "Previous copy kept" ] && ! blk_url_stale "$key" && continue
             dl_recently_failed "url_${key}" && continue
         fi
         if fetch_with_mirrors "$url" "$tmp" 60 && [ -s "$tmp" ]; then
@@ -2112,11 +2134,12 @@ download_custom_urls(){
                 log_msg "Custom URL rejected: $url returned an HTML page, not a list — use the direct link to the raw file (for GitHub: raw.githubusercontent.com/…, not github.com/…/blob/…). $prev; retries paused for 6h ('Update now' retries at once)"
             else
                 # shellcheck disable=SC2046
-                set -- $(classify_user_list "$tmp" "$tmp.d" "$tmp.c")
+                set -- $(classify_user_list "$tmp" "$tmp.d" "$tmp.c" "$tmp.x")
                 # Usable = IPv4 + real domains; bare whole-TLD words ($5) alone don't make a list
                 # (a plain-text "Page not found" body must not replace a good copy).
                 if [ $((${1:-0} + ${2:-0} - ${5:-0})) -gt 0 ]; then
-                    rm -f "$GEO_DIR/domains/userurl_${key}.txt" "$GEO_DIR/geoip/userurl_${key}.cidr"
+                    rm -f "$GEO_DIR/domains/userurl_${key}.txt" "$GEO_DIR/domains/userurl_${key}.exc" "$GEO_DIR/geoip/userurl_${key}.cidr"
+                    touch "$tmp.x"; mv "$tmp.x" "$GEO_DIR/domains/userurl_${key}.exc"      # always, and the youngest: see blk_url_ok
                     [ -f "$tmp.d" ] && mv "$tmp.d" "$GEO_DIR/domains/userurl_${key}.txt"
                     [ -f "$tmp.c" ] && mv "$tmp.c" "$GEO_DIR/geoip/userurl_${key}.cidr"
                     rm -f "$(dl_fail_stamp "url_${key}")" 2>/dev/null
@@ -2130,7 +2153,7 @@ download_custom_urls(){
             dl_mark_failed "url_${key}"
             log_msg "Custom URL download failed: $url ($(echo "$prev" | tr 'PN' 'pn'); retries paused for 6h — 'Update now' retries at once)"
         fi
-        rm -f "$tmp" "$tmp.d" "$tmp.c"
+        rm -f "$tmp" "$tmp.d" "$tmp.c" "$tmp.x"
     done
     prune_custom_urls
 }
@@ -2142,7 +2165,7 @@ log_url_backoff(){
     local u key f _then _left
     for u in $(geo_union_urls); do
         key=$(url_key "$u"); [ -n "$key" ] || continue
-        [ -f "$GEO_DIR/domains/userurl_${key}.txt" ] || [ -f "$GEO_DIR/geoip/userurl_${key}.cidr" ] && continue
+        [ -f "$GEO_DIR/domains/userurl_${key}.txt" ] || [ -f "$GEO_DIR/geoip/userurl_${key}.cidr" ] && ! blk_url_stale "$key" && continue
         dl_recently_failed "url_${key}" || continue
         f=$(dl_fail_stamp "url_${key}"); _then=$(cat "$f" 2>/dev/null)
         _left=$(( (21600 - ($(date +%s) - ${_then:-0})) / 60 ))
@@ -2152,12 +2175,14 @@ log_url_backoff(){
 }
 
 # "120 IPv4, 3 domains[, N IPv6 skipped …][, M unrecognized skipped]" from classify_user_list's
-# counts ($1 IPv4, $2 domains, $3 IPv6, $4 unrecognized; $5 = how many of $2 are bare TLD rules).
+# counts ($1 IPv4, $2 domains, $3 IPv6, $4 unrecognized; $5 = how many of $2 are bare TLD rules;
+# $6 = exceptions the list makes for itself).
 user_list_summary(){
     local s="${1:-0} IPv4, ${2:-0} domains"
     [ "${5:-0}" -gt 0 ] 2>/dev/null && s="$s (${5} of them whole-TLD rules like 'ru')"
     [ "${3:-0}" -gt 0 ] 2>/dev/null && s="$s, ${3} IPv6 skipped (only IPv4 is routed)"
     [ "${4:-0}" -gt 0 ] 2>/dev/null && s="$s, ${4} unrecognized entries skipped"
+    [ "${6:-0}" -gt 0 ] 2>/dev/null && s="$s, ${6} exceptions"
     echo "$s"
 }
 
@@ -2324,7 +2349,13 @@ ipset_load_file(){
 # comments (`#` anywhere; `;`, `//`, `!` at line start), several entries per line (space/tab/
 # comma/semicolon/pipe separated), quotes and [ ] { } (JSON arrays), v2fly `domain:`/`full:`
 # prefixes, pasted URLs (reduced to their host: scheme, user@, :port, path dropped), `*.`/`+.`/
-# leading-dot wildcards, ip:port. Only VALID IPv4 reaches cidr_out (see ipv4_restore_lines for
+# leading-dot wildcards, ip:port, hosts files ("0.0.0.0 name"), dnsmasq lines (local=/a/b/,
+# address=/a/0.0.0.0, ipset=/a/set). An ad-blocker's rule is an entry only when it means a whole
+# domain ("||name^"); "yandex.ru,vk.com##.banner" or "||facebook.com^$third-party" speak of parts of
+# pages and mention sites they do not mean (until 1.5.32 such a line was split into words: EasyList
+# put google.com and youtube.com on the list, AdGuard's DNS filter gave 153 names of 207 900). Its
+# exceptions ("@@||name^") go to exc_out if one is given.
+# Only VALID IPv4 reaches cidr_out (see ipv4_restore_lines for
 # why that matters); IPv6 is counted and skipped (the geo sets are family inet). A domain needs a
 # dot and a letter in its last label, labels <=63 and names <=253 chars (a longer one fails
 # `dnsmasq --test`, which drops ALL domain routing for that round). A bare single label is taken
@@ -2332,11 +2363,11 @@ ipset_load_file(){
 # ("91.108.4.0/22,RU", "Hetzner Online GmbH", a "Page not found" body) must never become
 # `ipset=/ru/` — that routes an entire TLD. Such TLD rules are counted separately so a download
 # consisting only of them doesn't pass as a usable list. Output files are created only when
-# non-empty. Echoes "<IPv4> <domains> <IPv6> <unrecognized> <single-label domains>".
+# non-empty. Echoes "<IPv4> <domains> <IPv6> <unrecognized> <single-label domains> <exceptions>".
 classify_user_list(){
-    local infile="$1" dom_out="$2" cidr_out="$3"
-    [ -f "$infile" ] || { echo "0 0 0 0 0"; return 0; }
-    LC_ALL=C awk -v dout="$dom_out" -v cout="$cidr_out" -v bom="$(printf '\357\273\277')" '
+    local infile="$1" dom_out="$2" cidr_out="$3" exc_out="$4"
+    [ -f "$infile" ] || { echo "0 0 0 0 0 0"; return 0; }
+    LC_ALL=C awk -v dout="$dom_out" -v cout="$cidr_out" -v xout="$exc_out" -v bom="$(printf '\357\273\277')" '
         function v4ok(t,   a, p) {
             p = split(t, a, /[.\/]/)
             if (p < 4 || p > 5 || t !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) return 0
@@ -2346,8 +2377,37 @@ classify_user_list(){
         }
         function num(t,   a) { split(t, a, "."); return ((a[1] * 256 + a[2]) * 256 + a[3]) * 256 + a[4] }
         NR == 1 && index($0, bom) == 1 { $0 = substr($0, length(bom) + 1) }
+        # What big lists consist of, one name per line: a plain one, "||name^", "0.0.0.0 name", "local=/name/".
+        length($0) < 64 && /^[a-z0-9_-]+(\.[a-z0-9_-]+)*\.[a-z][a-z0-9_-]*$/ { print > dout; ndom++; next }
+        length($0) < 67 && /^\|\|[a-z0-9_-]+(\.[a-z0-9_-]+)*\.[a-z][a-z0-9_-]*\^$/ { print substr($0, 3, length($0) - 3) > dout; ndom++; next }
+        length($0) < 72 && /^0\.0\.0\.0 [a-z0-9_-]+(\.[a-z0-9_-]+)*\.[a-z][a-z0-9_-]*$/ { print $2 > dout; ndom++; next }
+        length($0) < 72 && /^local=\/[a-z0-9_-]+(\.[a-z0-9_-]+)*\.[a-z][a-z0-9_-]*\/$/ { print substr($0, 8, length($0) - 8) > dout; ndom++; next }
         {
-            gsub(/\r/, ""); sub(/#.*/, ""); sub(/^[ \t]*(;|\/\/|!).*/, "")
+            gsub(/\r/, "")
+            if ($0 ~ /^[ \t]*(local|server|address|ipset|nftset)=\/.*\//) {      # dnsmasq: the names stand between the slashes
+                m = split($0, f, "/"); line = ""
+                if ($0 ~ /^[ \t]*address=/ && f[m] !~ /^(#|0\.0\.0\.0|127\.0\.0\.1|::1?)?[ \t]*$/) { nbad++; next }
+                if ($0 ~ /^[ \t]*server=/ && f[m] ~ /^#[ \t]*$/) {      # "ask the usual servers": what the list spares below a name it blocks
+                    for (i = 2; i < m; i++) if (xout != "" && f[i] ~ /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+$/) { print tolower(f[i]) > xout; nexc++ }
+                    next
+                }
+                for (i = 2; i < m; i++) line = line " " f[i]
+                $0 = line
+            }
+            # "[Adblock Plus 2.0]" is a header; ["a.com","b.com"], [a.com], [2001:db8::1] and "[Tag] a.com" hold entries.
+            if ($0 ~ /^[ \t]*\[[A-Za-z ]+[0-9.]*\][ \t]*$/) next
+            sub(/^[ \t]*([#;!]|\/\/).*/, ""); sub(/[ \t]#.*/, "")
+            # An ad-blocker rule. ("$" and "^" tell one by the first word only: a remark may name a price; and not
+            # in JSON, where one regex would cost the whole line, often the whole list.)
+            if ($0 ~ /^[ \t]*[^ \t]*[$^]/ && $0 !~ /^[ \t]*(\{|\[ *["{])/ || $0 ~ /^[ \t]*(@@|\|[^ \t])/ || $0 ~ /^[ \t]*[^# \t]+#[@?$%]*#/) {
+                sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "")
+                if ($0 ~ /^@@\|\|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+\^\|?(\$important)?$/ && xout != "") {
+                    sub(/^@@\|\|/, ""); sub(/\^.*/, ""); print tolower($0) > xout; nexc++; next
+                }
+                if ($0 !~ /^\|\|[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+\^\|?(\$(important|all|doc|document))?$/) { nbad++; next }
+                sub(/^\|\|/, ""); sub(/\^.*/, "")
+            }
+            sub(/#.*/, ""); sub(/[ \t,;|]+$/, "")      # (BusyBox 1.25 makes an entry of a separator at the end)
             n = split($0, tok, /[ \t,;|]+/); nt = 0
             for (i = 1; i <= n; i++) if (tok[i] != "") nt++
             for (i = 1; i <= n; i++) {
@@ -2366,17 +2426,18 @@ classify_user_list(){
                     if (v4ok(rg[1]) && v4ok(rg[2]) && num(rg[1]) <= num(rg[2])) { print t > cout; nv4++ } else nbad++
                     continue
                 }
+                if (nt > 1 && (t == "0.0.0.0" || t ~ /^127\.0\.0\./ || t == "255.255.255.255")) continue      # a hosts file
                 if (t ~ /^[0-9.\/]+$/) { if (v4ok(t)) { print t > cout; nv4++ } else nbad++; continue }
                 if (t ~ /:/) { if (t ~ /^[0-9a-f:.\/]+$/ && t ~ /:.*:/) nv6++; else nbad++; continue }
                 sub(/^(\*|\+)?\./, "", t); sub(/\.$/, "", t)
-                if (length(t) > 253 || t ~ /[^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.]/) { nbad++; continue }
+                if (length(t) > 253 || length(t) > 63 && t ~ /[^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.][^.]/) { nbad++; continue }
                 lab = t; sub(/^.*\./, "", lab)
                 if (t ~ /^[a-z0-9_-]+(\.[a-z0-9_-]+)+$/ && lab ~ /[a-z]/) { print t > dout; ndom++ }
                 else if (nt == 1 && !q && (t ~ /^[a-z][a-z]+$/ || t ~ /^xn--[a-z0-9-]+$/)) { print t > dout; ndom++; ntld++ }
                 else nbad++
             }
         }
-        END { printf "%d %d %d %d %d\n", nv4, ndom, nv6, nbad, ntld }' "$infile"
+        END { printf "%d %d %d %d %d %d\n", nv4, ndom, nv6, nbad, ntld, nexc }' "$infile"
 }
 
 # Regenerate policy <id>'s pasted-file lists for channel <kind> (inc=custom_files [include],
@@ -2459,15 +2520,21 @@ apply_custom_geo(){
 # Extract the UNION of every policy's GeoSite categories from the shared v2fly DB into shared
 # domains/v2fly_<cat>.txt files (one extraction per unique category; two policies sharing a
 # category share the file). Stale category files no longer selected by anyone are removed.
+# blk_warm calls it without the operation lock, hence the way round through a file aside. Its directory is named
+# after this very subshell: $$ is one and the same in all background jobs of a process, and two of them (the
+# download of missing lists and a failover of the health check, both started by one "Restart") would mix up
+# their categories.
 build_geosite_domains(){
     mkdir -p "$GEO_DIR/domains"
-    local union=" $(geo_union_geosite) " f cat _gs_cats=0 _gs_ok=0
+    local union=" $(geo_union_geosite) " f cat _gs_cats=0 _gs_ok=0 _t
+    dnsreload_self; _t="$GEO_DIR/.conf.g${DR_SELF:-$$}"
     for f in "$GEO_DIR"/domains/v2fly_*.txt; do
         [ -f "$f" ] || continue
         cat=$(basename "$f" .txt); cat=${cat#v2fly_}
         case "$union" in *" $cat "*) ;; *) rm -f "$f" ;; esac
     done
     [ -f "$GEO_DIR/v2fly_all.yml" ] || return 0
+    mkdir -p "$_t"
     for cat in $(geo_union_geosite); do
         [ -z "$cat" ] && continue
         # 2026-07: upstream switched dlc.dat_plain.yml to quoted name scalars (`- name: "xai"`;
@@ -2485,10 +2552,11 @@ build_geosite_domains(){
             }
             found && /^ *- ["'\'' ]*domain:/ { sub(/^ *- ["'\'' ]*domain:/,""); sub(/["'\'' ]*$/,""); print }
             found && /^ *- ["'\'' ]*full:/ { sub(/^ *- ["'\'' ]*full:/,""); sub(/["'\'' ]*$/,""); print }
-        ' "$GEO_DIR/v2fly_all.yml" > "$GEO_DIR/domains/v2fly_${cat}.txt"
+        ' "$GEO_DIR/v2fly_all.yml" > "$_t/c" && mv -f "$_t/c" "$GEO_DIR/domains/v2fly_${cat}.txt"
         _gs_cats=$((_gs_cats+1))
         [ -s "$GEO_DIR/domains/v2fly_${cat}.txt" ] && _gs_ok=$((_gs_ok+1))
     done
+    rm -rf "$_t"
     # Self-diagnosis (the fingerprint of the 2026-07 breakage): DB present, categories selected,
     # yet EVERY extraction came out empty — the upstream YAML format changed again, or none of
     # the selected names exist anymore. One empty file among non-empty ones is NOT flagged
@@ -2552,10 +2620,23 @@ geo_urls_missing(){
     local u key
     for u in $(geo_union_urls); do
         key=$(url_key "$u"); [ -n "$key" ] || continue
-        { [ ! -f "$GEO_DIR/domains/userurl_${key}.txt" ] && [ ! -f "$GEO_DIR/geoip/userurl_${key}.cidr" ]; } \
-            && ! dl_recently_failed "url_${key}" && return 0
+        [ -f "$GEO_DIR/domains/userurl_${key}.txt" ] || [ -f "$GEO_DIR/geoip/userurl_${key}.cidr" ] && ! blk_url_stale "$key" && continue
+        dl_recently_failed "url_${key}" || return 0
     done
     return 1
+}
+
+# Is the copy of this link ($1 = its key) one that 1.5.32 or older made, and the link on the block lists? Those
+# versions took an ad filter apart word by word, and EasyList put google.com and youtube.com on the list. In a
+# policy such a copy goes on as before until the next update; blocking with it would hit the whole home, so there it
+# counts as not downloaded.
+blk_url_stale(){ ! blk_url_ok "$1" && policy_url_keys blk | grep -qxF "$1"; }
+
+# Every copy made since 1.5.33 has an .exc, an empty one if need be, and it is the youngest of the three: an older
+# version somebody has gone back to for a while writes the other two anew and knows nothing of it.
+blk_url_ok(){
+    local _f="$GEO_DIR/domains/userurl_$1"
+    [ -f "$_f.exc" ] && ! [ "$_f.txt" -nt "$_f.exc" ] && ! [ "$GEO_DIR/geoip/userurl_$1.cidr" -nt "$_f.exc" ]
 }
 
 # Download only the MISSING shared geo files (union across policies). Used by ensure_geo's
@@ -2826,12 +2907,13 @@ wait_for_agh(){
 
 # Single source of truth for "should the global :53 DNS interception be installed right now?"
 # so setup_firewall and the watchdog reconciler make the SAME decision and can't drift.
-# Returns 0 (wanted) only when a VPN/geo policy needs forced DNS AND no co-resident DNS owner
-# (user opt-out, zapret/xray, or firmware DNSFilter/Director/DoT) is present AND dnsmasq is up.
+# Returns 0 (wanted) only when a VPN/geo policy or a blocked name needs forced DNS AND no co-resident
+# DNS owner (user opt-out, zapret/xray, or firmware DNSFilter/Director/DoT) is present AND dnsmasq is up.
 intercept_wanted(){
     local dp
     dp=$(get_setting awg_default_policy); [ -z "$dp" ] && dp="direct"
-    { [ "$dp" != "direct" ] || geo_in_use; } || return 1
+    # (any_geo_routed: a peer of our server with a Geo policy that has no lists, setup_firewall counts it too.)
+    { [ "$dp" != "direct" ] || geo_in_use || blk_names_live || any_geo_routed; } || return 1
     [ "$(get_setting awg_no_dns_intercept)" = "1" ] && return 1
     zapret_active && return 1
     fw_dns_redirect_active && return 1
@@ -2968,7 +3050,24 @@ resolve_domain_v4(){
 setup_ipv6_block(){
     local ipv6_svc
     ipv6_svc=$(nvram get ipv6_service 2>/dev/null)
-    [ "$ipv6_svc" = "disabled" ] || [ -z "$ipv6_svc" ] && return 0
+    # Off on the first WAN is not off for the LAN where the firmware lets IPv6 be set up for every WAN
+    # (MTWANCFG=y: gnuton's DSL-AX82U): with Dual WAN it then takes the second WAN's
+    # (wan_primary_ifunit_ipv6). Every other firmware has that key too, but there it stays "disabled";
+    # an empty answer is no answer, as below. Asked only while the WebRTC protection is on: nothing
+    # else needs to know. (With Dual WAN off the key may be a leftover: a refusal too many, no harm.)
+    if [ "$ipv6_svc" = "disabled" ] && [ "$(webrtc_mode)" != off ]; then
+        case "$(nvram get ipv61_service 2>/dev/null)" in
+            '')       return 0 ;;
+            disabled) ;;
+            *)        webrtc_v6_sync; return 0 ;;
+        esac
+    fi
+    if [ "$ipv6_svc" = "disabled" ] || [ -z "$ipv6_svc" ]; then
+        webrtc_gap no-ipv6 0
+        # Switched off while the WebRTC rules stood: they go. (No answer from nvram is not "switched off".)
+        [ -n "$ipv6_svc" ] && [ -f /proc/net/ip6_tables_names ] && webrtc_v6_drop
+        return 0
+    fi
     # Idempotent (-C guard) so setup_firewall can re-assert it on every Apply without
     # stacking duplicates. setup_firewall is the single rebuild point that all three trigger
     # paths (do_start, do_firewall_restart, awgsaveconf) hit, so the IPv6 block stays
@@ -2977,11 +3076,13 @@ setup_ipv6_block(){
         || ip6tables -I FORWARD -i br0 -o "$IFACE" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
     ip6tables -C FORWARD -i "$IFACE" -o br0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null \
         || ip6tables -I FORWARD -i "$IFACE" -o br0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
+    webrtc_v6_sync
 }
 
 cleanup_ipv6_block(){
     ip6tables -D FORWARD -i br0 -o "$IFACE" -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
     ip6tables -D FORWARD -i "$IFACE" -o br0 -j REJECT --reject-with icmp6-adm-prohibited 2>/dev/null
+    webrtc_v6_drop
 }
 
 # Remove ONLY the global :53 DNS-interception rules (DNAT + DoH/DoT REJECTs). Factored out of
@@ -3129,6 +3230,73 @@ ipset_replay_dynamic(){
             $2 = n; print
         }' | ipset restore -! 2>/dev/null
     return 0
+}
+
+# ---- A name that has left the exclusions ----
+# An Apply carries over what the sets have learned from DNS, and nobody knows which name brought which
+# address. For a name that is taken out of a policy's exclusions ("Via VPN" in the traffic analysis does
+# it with one click) that is wrong: an exclusion wins over every list, so the old addresses held the
+# name where it was for up to 24 hours, however often "Apply" was pressed. Such an exclusion set
+# gives up all it has learned; the pre-resolve brings the names that stay back within seconds, the
+# questions of the devices what is below them.
+
+# Which exclusion sets ($2, a list of names) has some name left between the conf in force and the new
+# "ipset" part of it ($1)? For dnsmasq the most exact line counts, so a name leaves as well when a
+# line of its own, or of a name in between, appears below the excluded one.
+exc_lost(){
+    [ -f "$DNSMASQ_AWG_CONF" ] || return 0
+    [ -f "$1" ] || set -- /dev/null "$2"
+    awk -v xs="$2" '
+        function ex(s,   n, i, r) { n = split(s, a, ","); r = ""; for (i = 1; i <= n; i++) if (a[i] in X) r = r a[i] ","; return r }
+        function miss(e, s,   n, i, r) { n = split(e, a, ","); r = ""; for (i = 1; i < n; i++) if (!index("," s ",", "," a[i] ",")) r = r a[i] ","; return r }
+        function up(d,   j) { j = index(d, "."); return j ? substr(d, j + 1) : "" }
+        function lose(e,   n, i) { n = split(e, a, ","); for (i = 1; i < n; i++) L[a[i]] = 1 }
+        BEGIN { n = split(xs, a, " "); for (i = 1; i <= n; i++) X[a[i]] = 1 }
+        P > 1 && !any { exit }
+        !/^ipset=\// { next }
+        { m = split($0, f, "/"); s = f[m] }
+        P == 1 {        # the excluded names of the conf in force, and all that is above them
+            if ((e = ex(s)) == "") next
+            any = 1
+            for (i = 2; i < m; i++) { O[f[i]] = e; for (q = f[i]; q != ""; q = up(q)) T[q] = "" }
+            next
+        }
+        P == 2 {        # T = what the new one says there; C = names of the new one below an excluded name, without the exclusion
+            for (i = 2; i < m; i++) {
+                if (f[i] in T) T[f[i]] = s
+                for (q = up(f[i]); q != "" && !(q in O); q = up(q));
+                if (q == "" || (f[i] in O) || (e = miss(O[q], s)) == "") continue
+                C[f[i]] = e
+                for (q = f[i]; !(q in O); q = up(q)) U[q] = 0
+            }
+            next
+        }
+        { for (i = 2; i < m; i++) if (f[i] in U) U[f[i]] = 1 }     # had a line between the two all along
+        END {
+            for (d in O) { for (q = d; q != "" && T[q] == ""; q = up(q)); lose(miss(O[d], q == "" ? "" : T[q])) }
+            for (d in C) { for (q = d; !(q in O) && !U[q]; q = up(q)); if (q in O) lose(C[d]) }
+            for (s in L) print s
+        }' P=1 "$DNSMASQ_AWG_CONF" P=2 "$1" P=3 "$DNSMASQ_AWG_CONF" 2>/dev/null
+}
+
+# Not before dnsmasq has the new rules: until then it would put the addresses straight back. An Apply
+# that comes first does not carry the entries of these sets over (setup_firewall looks at both files).
+# $1 = the conf dnsmasq has read (dnsmasq_conf_sig). An Apply writes its conf first and notes the sets
+# down after that. So if another conf is there once we have taken the notes, they may be about that one:
+# they wait for the job of that Apply, which comes right behind us.
+exc_forget(){
+    local _s
+    [ -s "$EXC_DROP" ] || [ -s "$EXC_DROP.run" ] || return 0
+    cat "$EXC_DROP.run" 2>/dev/null >> "$EXC_DROP"      # left by a job that was killed here, or came too early
+    mv -f "$EXC_DROP" "$EXC_DROP.run" 2>/dev/null
+    [ "$(dnsmasq_conf_sig)" = "$1" ] || return 0
+    for _s in $(sort -u "$EXC_DROP.run"); do
+        geo_set_ours 2 "$_s" || continue
+        ipset save "$_s" 2>/dev/null | awk -v o="$_s" '$1 == "add" && $2 == o && !/ timeout 0( |$)/ { print "del", o, $3 }' | ipset restore -! 2>/dev/null
+        log_msg "A name has left the exclusions: what $_s had learned from DNS is dropped and learned anew"
+    done
+    geoset_gen_bump
+    rm -f "$EXC_DROP.run"
 }
 
 # --- DNS-learned entries across a stop -> start (1.5.30) ---
@@ -3301,7 +3469,8 @@ reconcile_owned_sets(){
 }
 
 # Fingerprint of everything that determines the AWG chain's rule content: header exclusions
-# (lan/srv/endpoint), the device list + policies, the default policy, and each geo policy's
+# (lan/srv/endpoint), the device list + policies, the default policy, the WebRTC protection (with
+# the tunnel address its rules name), and each geo policy's
 # mode + set availability (emit_geo_rules skips a missing/foreign set, which changes the chain
 # — so availability is part of the identity). Same inputs -> same chain, so a matching
 # fingerprint lets setup_firewall keep the LIVE chain untouched (the sets under it were already
@@ -3309,6 +3478,7 @@ reconcile_owned_sets(){
 chain_state_sig(){
     {
         echo "v1|$1|$2|$3|$4|$FWMARK|$RT_TABLE|$AWG_CHAIN"
+        [ "$(webrtc_mode)" = off ] || echo "rtc|$(webrtc_mode)|$(tun_ip4)"
         cat "$CLIENTS_FILE" 2>/dev/null
         local _gid _set _exc
         for _gid in $(geo_ids); do
@@ -3393,8 +3563,14 @@ cleanup_firewall(){
     iptables -t mangle -X "$AWG_CHAIN" 2>/dev/null
 
     # Remove the Xray-priority chain (hooked ahead of XRAYUI) too — it lives and dies with our
-    # firewall.
+    # firewall. The WebRTC chain goes last: both of the others jump to it.
     cleanup_xray_priority
+    webrtc_chain_drop
+    rm -f "$RTC_STATE"
+
+    # The rule that refuses blocked addresses: it names two of the sets destroyed below.
+    blk_fw_drop
+    rm -f "$BLK_STATE"
 
     # Remove every copy of our policy ip rules (prio 97-100 + table/fwmark fallback)
     drain_ip_rules
@@ -3409,19 +3585,7 @@ cleanup_firewall(){
     destroy_owned_sets
 
     # Remove dnsmasq config (+ the tunnel-DNS flag in lockstep — see TUNNEL_DNS_FLAG invariant)
-    rm -f "$DNSMASQ_AWG_CONF"
-    rm -f "$TUNNEL_DNS_FLAG"
-    # Fixed-string removal (the path contains '.', which a sed regex would treat as any-char and
-    # could match an unrelated line). Gate the rewrite on the line being PRESENT, then do the
-    # strip+mv UNCONDITIONALLY: the old `grep -vF ... > tmp && mv` chained the mv on grep's exit
-    # code, so when our conf-file line was the ONLY line in the include, `grep -v` printed nothing,
-    # exited 1, and the `&& mv` was SKIPPED — leaving the dangling `conf-file=$DNSMASQ_AWG_CONF`
-    # pointed at a file we just deleted (fatal to the firmware's dnsmasq at the next boot/restart).
-    # An empty result is the correct outcome here.
-    if [ -f "$DNSMASQ_INCLUDE" ] && grep -qF "$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
-        grep -vF "$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" > "${DNSMASQ_INCLUDE}.tmp" 2>/dev/null
-        mv "${DNSMASQ_INCLUDE}.tmp" "$DNSMASQ_INCLUDE"
-    fi
+    awg_conf_remove
 
     # Remove the geo-update cron (re-added by setup_firewall only when autoupdate is on, so
     # toggling it off is honored here). The self-heal watchdog cron is deliberately NOT
@@ -3826,8 +3990,9 @@ reload_dnsmasq(){
         # deterministically, so an unchanged selection md5s the same. We store "<pid>|<md5>": pinning
         # the PID means an external dnsmasq restart (PID changed) forces a real reload, and the
         # cleanup_firewall strip/re-add of our include between Applies (which does NOT restart
-        # dnsmasq) can't trick us into skipping while dnsmasq lacks the rules.
-        _sig=$(md5sum "$DNSMASQ_AWG_CONF" 2>/dev/null | awk '{print $1}')
+        # dnsmasq) can't trick us into skipping while dnsmasq lacks the rules. "none" instead of the
+        # md5 (dnsmasq_conf_sig): after a Stop the conf may still be there, on a read-only drive.
+        _sig=$(dnsmasq_conf_sig)
         if [ -n "$_sig" ] && [ -n "$oldpid" ] && [ "$(cat "$DNSRELOAD_SIG" 2>/dev/null)" = "${oldpid}|${_sig}" ]; then
             log_msg "dnsmasq geo conf unchanged and same resolver instance — skipping restart"
         else
@@ -3836,28 +4001,63 @@ reload_dnsmasq(){
             _step=1
             _memav=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null)
             [ -n "$_memav" ] && [ "$_memav" -lt 81920 ] && _step=4
+            # Not everything dnsmasq reads is in that md5: the interface of our server, the query log of the
+            # traffic analysis. Whoever changes those takes DNSRELOAD_SIG away and queues a reload of their
+            # own. So it has to be there from now on; gone after the restart = they came too late for us.
+            _mark(){ echo restarting 2>/dev/null > "$DNSRELOAD_SIG"; }
+            _mark
+            oldpid=$(pidof dnsmasq 2>/dev/null | tr ' ' '\n' | sort | tr '\n' ' ')      # a restart by somebody else counts from the mark on only
             i=0; _took=0
             while [ $i -lt 30 ]; do
                 _rc_settle
-                # rc may have executed a PREVIOUS attempt while we waited for it to go
-                # idle — don't fire another restart over a resolver that just reloaded
+                # An Apply may have written another conf while we waited: then only a restart from
+                # now on counts. With the same one, rc may have executed a PREVIOUS attempt
+                # meanwhile — don't fire another restart over a resolver that just reloaded
                 # (a needless bounce only widens the :53 outage window).
-                if _reload_took; then _took=1; break; fi
-                _beat restart
+                _s=$(dnsmasq_conf_sig)
+                if [ "$_s" != "$_sig" ]; then
+                    _sig=$_s
+                    oldpid=$(pidof dnsmasq 2>/dev/null | tr ' ' '\n' | sort | tr '\n' ' ')
+                elif _reload_took; then
+                    _took=1; break
+                fi
+                _beat restart; _mark
                 service restart_dnsmasq >/dev/null 2>&1
                 sleep 2
                 if _reload_took; then _took=1; break; fi
+                # No dnsmasq at all after the second try: let the block lists go, not the home's DNS.
+                [ $i -ge 1 ] && ! pidof dnsmasq >/dev/null 2>&1 && blk_conf_strip
                 i=$((i + 1))
                 sleep "$_step"
             done
             if [ "$_took" = 1 ]; then
-                log_msg "dnsmasq reloaded (geo rules active)"
-                [ -n "$_sig" ] && echo "${newpid}|${_sig}" > "$DNSRELOAD_SIG"
+                if [ "$_sig" = none ]; then log_msg "dnsmasq reloaded (without our rules)"; else log_msg "dnsmasq reloaded (geo rules active)"; fi
+                # Changed again while dnsmasq was reading: nobody knows which of the two it has got.
+                # "?" is like no other, so whoever changed it gets a restart of their own.
+                [ "$(dnsmasq_conf_sig)" = "$_sig" ] || _sig="?"
+                [ -n "$_sig" ] && [ -f "$DNSRELOAD_SIG" ] && echo "${newpid}|${_sig}" > "$DNSRELOAD_SIG"
             else
                 # The conf did NOT reach dnsmasq: tell the reaper, so a job that later stalls in
                 # the DNS wait / pre-resolve is re-queued instead of logged as "already loaded".
                 true 2>/dev/null > /tmp/.awg_dnsreload/unloaded
                 log_msg "WARNING: dnsmasq reload never took (rc kept dropping restart_dnsmasq); geo domains may need a manual restart"
+            fi
+        fi
+        # Long lists take their time, and a dnsmasq they are too much for dies over them later than the
+        # two seconds above: wait until it answers. The lists go first, as they do up there.
+        _dw=10
+        if grep -q '^local=/' "$DNSMASQ_AWG_CONF" 2>/dev/null; then
+            while [ $_dw -gt 0 ] && pidof dnsmasq >/dev/null 2>&1; do
+                _beat dnswait
+                nslookup localhost 127.0.0.1 >/dev/null 2>&1 && break
+                _dw=$((_dw - 1)); sleep 1
+            done
+            if ! pidof dnsmasq >/dev/null 2>&1 && blk_conf_strip; then
+                rm -f "$DNSRELOAD_SIG"
+                _rc_settle; _sig=$(dnsmasq_conf_sig)
+                _beat strip
+                service restart_dnsmasq >/dev/null 2>&1
+                sleep 2
             fi
         fi
         # Self-heal: if dnsmasq is NOT running at all now, the LAN just lost DHCP/DNS. But DON'T
@@ -3905,15 +4105,8 @@ reload_dnsmasq(){
                 # so the LAN gets its resolver back. Degraded geo beats a dead LAN; conf kept as .bad.
                 log_msg "ERROR: dnsmasq still down — removing AWG dnsmasq rules + restarting to restore DNS/DHCP (conf kept as ${DNSMASQ_AWG_CONF}.bad)"
                 awg_incident "dnsmasq stayed DOWN after reload — stripped AWG dnsmasq rules to restore LAN DNS/DHCP"
-                rm -f "$DNSMASQ_AWG_CONF"
-                rm -f "$TUNNEL_DNS_FLAG"   # conf (incl. server=@awg0) gone — flag must fall with it
+                awg_conf_remove
                 rm -f "$DNSRELOAD_SIG"   # conf unloaded — force a real restart on the next reload
-                # Reliable strip (see cleanup_firewall): a bare `grep -vF ... && mv` skips the mv
-                # when our line is the only one, leaving a dangling conf-file= that breaks dnsmasq.
-                if [ -f "$DNSMASQ_INCLUDE" ] && grep -qF "$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
-                    grep -vF "$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" > "${DNSMASQ_INCLUDE}.tmp" 2>/dev/null
-                    mv "${DNSMASQ_INCLUDE}.tmp" "$DNSMASQ_INCLUDE"
-                fi
                 _j=0
                 while [ $_j -lt 15 ]; do
                     _rc_settle
@@ -3943,14 +4136,21 @@ reload_dnsmasq(){
                 fi
             fi
         fi
+        [ -f /tmp/.awg_dnsreload/unloaded ] || exc_forget "$_sig"
         _beat dnswait
-        wait_for_dns 10
+        wait_for_dns $_dw
         # Install the LAN :53 DNAT ONLY now that dnsmasq is confirmed answering. Doing it
         # before/while the restart_dnsmasq loop above bounces the resolver would DNAT every
         # client's DNS to a dead dnsmasq — the all-LAN "can't connect" blackout. The arg is
-        # passed only by setup_firewall when interception is wanted; every other caller omits
-        # it, so they never touch the DNAT. setup_dns_interception self-guards on dnsmasq up.
-        [ "$1" = "1" ] && setup_dns_interception
+        # passed only by setup_firewall (1 = interception is wanted, 0 = it is not); every other
+        # caller omits it, so they never touch the DNAT. setup_dns_interception self-guards on
+        # dnsmasq up. Asked once more, for this job outlives the Apply it belongs to: stopped, or
+        # the last block list cleared in the meantime — not any more. And what the job before has
+        # put up behind the back of an Apply that does not want it is taken down here.
+        case "$1" in
+            1) is_running && intercept_wanted && setup_dns_interception ;;
+            0) dns_intercept_active && ! intercept_wanted && cleanup_dns_interception ;;
+        esac
         # Only when the conf actually carries domain rules: a filter-AAAA-only conf (CIDR-only
         # geo selection, no domains) has nothing to pre-resolve.
         if [ -f "$DNSMASQ_AWG_CONF" ] && grep -q '^ipset=' "$DNSMASQ_AWG_CONF" 2>/dev/null; then
@@ -4404,12 +4604,382 @@ reload_dnsmasq(){
     ) </dev/null >/dev/null 2>&1 &
 }
 
+# --- WebRTC leak protection (awg_webrtc = vpn | block, off by default; 1.5.31) ---
+# Under a Geo policy that tunnels only the listed addresses, a page opened through the VPN can
+# still have the browser ask a STUN server "which address do you see me from?". That server is on
+# no list, so the question leaves through the provider, and the page's script reads the provider's
+# address. ("VPN: all traffic" has no such leak: all IPv4 is tunnelled. A policy that tunnels
+# everything EXCEPT its list has none either, short of a STUN server that is on that list — a
+# country list holds some.)
+#
+# STUN is recognised by content, not by port: the magic cookie 0x2112A442 (RFC 5389) sits four
+# bytes into the UDP payload of every STUN message, and servers answer on 443, 80 or 19302 as
+# readily as on 3478.
+#
+# What is routed is the FLOW: its first packet decides, and nothing changes afterwards. Every
+# shortcut was tried in a lab with real browsers and breaks something real:
+#   * marking the STUN packets alone — the media of the same flow then leaves through the
+#     provider while its NAT mapping belongs to the tunnel: no call ever connects;
+#   * marking the usual STUN ports — other ports still leak, and peer-to-peer calls fail: the
+#     far end is told the VPN address while the packets come from the provider's;
+#   * remembering flows in an ipset — a flow already running when the rule appears is torn in
+#     two, and a STUN/TURN server INSIDE the LAN behind a port forward goes silent, because its
+#     answers carry the cookie as well.
+# Conntrack already keeps the memory this needs: once the first packet has left through the
+# tunnel, MASQUERADE has given the flow the tunnel's address, and that address stays its reply
+# destination for as long as the flow lives. Hence the two rules of the vpn mode — "first packet
+# + cookie" and "reply destination = the tunnel's address". (Not CONNMARK: the ctmark belongs to
+# the firmware's AiProtection/QoS, see flush_conntrack.)
+#
+# TURN over TCP goes the same way, by port (3478, 5349): the first packet of a TCP connection
+# carries nothing to recognise, and unlike with UDP these ports serve little else — anti-fraud
+# scripts ask over UDP and TCP at once. Not covered, and said so on the page: TURN over TCP on
+# other ports (443 and 80 as a rule, with TLS or without), and any plain request to an address
+# outside the lists. Nor is a STUN server at the VPN server's own address: the chains let that
+# address go directly before they come to the devices.
+webrtc_mode(){
+    local _m
+    _m=$(get_setting awg_webrtc)
+    case "$_m" in vpn|block) echo "$_m" ;; *) echo off ;; esac
+}
+
+# The tunnel's own IPv4 address — what MASQUERADE puts on everything that leaves through it.
+tun_ip4(){
+    ip -4 addr show "$IFACE" 2>/dev/null | awk '/inet /{sub(/\/.*/, "", $2); print $2; exit}'
+}
+
+# Run an iptables/ip6tables command and wait out the xtables lock (rc 4 — see ipt_add_once)
+# instead of reading it as a verdict on the rule. Any other code is returned as it is; the first
+# line of what the tool said on stderr is left in IPT_ERR. A lock that stays taken is waited for
+# twice, 8 s in all; from then on calls fail at once until one gets through again (IPT_SLEPT):
+# 4 s for each of thirty devices, with the operation lock held, would be worse than a missing rule.
+ipt_wait(){
+    local _n=0 _rc
+    while :; do
+        IPT_ERR=$("$@" 2>&1 >/dev/null); _rc=$?
+        # Quoted: the routers' ash (BusyBox 1.25.1) ends an unquoted word at a line break even
+        # inside ${}, and then cannot parse this whole file.
+        IPT_ERR="${IPT_ERR%%
+*}"
+        [ $_rc -eq 4 ] || { IPT_SLEPT=0; return $_rc; }
+        _n=$((_n + 1))
+        if [ $_n -ge 5 ] || [ "${IPT_SLEPT:-0}" -ge 8 ]; then return 4; fi
+        IPT_SLEPT=$((${IPT_SLEPT:-0} + 1))
+        sleep 1
+    done
+}
+
+# Match words for "a STUN message, unless it is Tailscale's or Syncthing's". $1 = 4 | 6 (IP version),
+# $2 = u32 | string. None of them holds a space or a glob, so callers expand this unquoted.
+# Both learn their address by STUN from the very socket that carries their traffic, announce it to
+# their peers and go on in a protocol of their own. Told the VPN's address, they would be sought
+# there while their packets come from the provider's — and drop to slow relays. Their requests are
+# signed: the first attribute is SOFTWARE, "tailnode" for Tailscale and empty for Syncthing. Browsers
+# send none, and a web page cannot make them. (Only these two texts, not "any SOFTWARE": the RFC
+# recommends the attribute to everybody, a browser may yet begin to send it.)
+webrtc_stun_match(){
+    case "$1:$2" in
+        # Offsets from the start of the IP header; 0>>22&0x3C is the length of an IPv4 header.
+        4:u32) echo '-m u32 --u32 0>>22&0x3C@12=0x2112A442 -m u32 ! --u32 0>>22&0x3C@28=0x80220008&&0>>22&0x3C@32=0x7461696C&&0>>22&0x3C@36=0x6E6F6465 -m u32 ! --u32 0>>22&0x3C@28=0x80220000' ;;
+        6:u32) echo '-m u32 --u32 52=0x2112A442 -m u32 ! --u32 68=0x80220008&&72=0x7461696C&&76=0x6E6F6465 -m u32 ! --u32 68=0x80220000' ;;
+        # The same places for an IP header without options. --to is the last offset the text may
+        # START at on the routers' kernels (it must END there on new ones); from = to never matches.
+        # The attribute's type belongs to the text: in a check between two browsers a user name
+        # stands at the same place, and the page chooses it — "tailnode" alone would let it out.
+        4:string) echo '-m string --algo bm --from 32 --to 36 --hex-string |2112a442| -m string ! --hex-string |80220008|tailnode --algo bm --from 48 --to 60 -m string ! --hex-string |80220000| --algo bm --from 48 --to 52' ;;
+        6:string) echo '-m string --algo bm --from 52 --to 56 --hex-string |2112a442| -m string ! --hex-string |80220008|tailnode --algo bm --from 68 --to 80 -m string ! --hex-string |80220000| --algo bm --from 68 --to 72' ;;
+    esac
+}
+
+# How can THIS router recognise STUN, and with which program? $1 = 4 | 6 (IP version). Tried out
+# in a scratch chain that nothing jumps to. Prints "<u32|string> <iptables to add the rules with>";
+# when nothing works, prints what was answered and returns 1 (4 = the lock stayed busy, which says
+# nothing about the router).
+#   * The one on PATH is not always the one that can: Entware's build has kept only the newest form
+#     of the conntrack match, and a 2.6.36 kernel (RT-AC68U and kin) does not have it — there the
+#     firmware's own program has to add the rules.
+#   * "Works" includes that every program on the box can LIST the rule: a listing aborts at the
+#     first match it has no library for, and a dump cut short there would hide the TPROXY/NFQUEUE
+#     rules that xray_redirect_active and zapret_active look for.
+webrtc_probe(){
+    local _t="${RTC_CHAIN}_T" _tool=iptables _tb=mangle _w _b _k _rc _ret=1 _err=""
+    if [ "$1" = 6 ]; then _tool=ip6tables; _tb=filter; fi
+    for _w in "$_tool" "/usr/sbin/$_tool" "/sbin/$_tool"; do
+        [ "$_w" = "$_tool" ] || [ -x "$_w" ] || continue
+        for _k in u32 string; do
+            ipt_wait "$_tool" -t $_tb -N "$_t" || ipt_wait "$_tool" -t $_tb -F "$_t"
+            [ $? -ne 4 ] || { echo "$IPT_ERR"; return 4; }
+            ipt_wait "$_w" -t $_tb -A "$_t" -p udp -m conntrack --ctstate NEW $(webrtc_stun_match "$1" "$_k") -j RETURN
+            _rc=$?
+            if [ $_rc -eq 0 ]; then
+                for _b in "$_tool" "/usr/sbin/$_tool" "/sbin/$_tool"; do
+                    [ "$_b" = "$_tool" ] || [ -x "$_b" ] || continue
+                    ipt_wait "$_b" -t $_tb -S "$_t"; _rc=$?
+                    [ $_rc -eq 0 ] || break
+                done
+            fi
+            [ $_rc -eq 0 ] || _err="${_err:+$_err; }$_w $_k: ${IPT_ERR:-rc=$_rc}"
+            ipt_wait "$_tool" -t $_tb -F "$_t"
+            ipt_wait "$_tool" -t $_tb -X "$_t"
+            if [ $_rc -eq 0 ]; then echo "$_k $_w"; return 0; fi
+            # Locked for seconds. Should the lock come free now, the next match would get in and be
+            # chosen, although this one works here just as well.
+            [ $_rc -eq 4 ] && { _ret=4; break 2; }
+        done
+    done
+    echo "$_err"
+    return $_ret
+}
+
+# The protection is switched on but cannot be installed. $1 = mode, $2 = nomatch | error (the
+# page explains it, see update_status), $3 = the journal text.
+webrtc_fail(){
+    echo "$1 $2" > "$RTC_STATE"
+    log_msg "WARNING: WebRTC protection is NOT active — $3"
+}
+
+# The protection is installed, but a part of it is missing: note that in RTC_STATE, for the page.
+# $1 = no-jump (the rules of a device), no-xray (the same next to Xray), no-ipv6; $2 = 1 missing,
+# 0 in place again.
+webrtc_gap(){
+    local _m="" _k="" _ipt="" _gaps=""
+    { read -r _m _k _ipt _gaps < "$RTC_STATE"; } 2>/dev/null
+    case "$_k" in u32|string) ;; *) return 0 ;; esac
+    case " $_gaps " in
+        *" $1 "*) [ "$2" = 0 ] || return 0; _gaps=$(echo " $_gaps " | sed "s/ $1 / /") ;;
+        *)        [ "$2" = 0 ] && return 0; _gaps="$_gaps $1" ;;
+    esac
+    echo "$_m" "$_k" "$_ipt" $_gaps > "$RTC_STATE"
+}
+
+# One rule of RTC_CHAIN, added with the program webrtc_probe chose ($_ipt of webrtc_chain_build).
+# Once a rule has been refused the chain will be thrown away: no point in the rest of them.
+_rtc_add(){
+    [ "$AWG_RTC_RETRY" = 1 ] && return 1
+    ipt_wait "$_ipt" -t mangle -A "$RTC_CHAIN" "$@" || _rtc_refused $? "$@"
+}
+
+# A rule was refused: $1 = with which code, the rest = the rule. Remembered for the caller's report,
+# and for the next Apply to try again — returns 1. Unless it is the device's address that iptables
+# cannot read (a typo, a host name, IPv6): code 2, and again for a rule that holds nothing else. The
+# device's Geo rules and ip rules have failed on it just the same, and no retry would help; so it is
+# left out, returns 0, and does not take the protection from all the other devices.
+_rtc_refused(){
+    local _r=$1 _e=$IPT_ERR; shift
+    case "$_r $1 $2" in
+        '2 -s '*)   set -- "$1" "$2" ;;
+        '2 -m mac') set -- "$1" "$2" "$3" "$4" ;;
+        *)          _r=0 ;;
+    esac
+    if [ $_r -eq 2 ]; then
+        ipt_wait iptables -t mangle -C PREROUTING "$@" -j RETURN
+        if [ $? -eq 2 ]; then
+            log_msg "WebRTC protection: a device is left out, iptables does not accept its address ($_e)"
+            return 0
+        fi
+    fi
+    AWG_RTC_RETRY=1; AWG_RTC_ERR=$_e
+    return 1
+}
+
+# (Re)build RTC_CHAIN for the saved mode; $1 = the default policy. Called before the main chain
+# is flushed, so a rebuild's marking gap does not grow by it. Leaves behind, for the rest of this
+# setup_firewall run: AWG_RTC_MODE — the mode, or empty for "emit no jump" (switched off, or not
+# installable: said in the journal and, through RTC_STATE, on the page); AWG_RTC_RETRY=1 — a rule
+# did not get in, so the chain must not be taken for finished. All or nothing: STUN sent into the
+# tunnel without the rule that keeps the rest of its flow there would only break calls.
+webrtc_chain_build(){
+    local _mode _tip="" _k _ipt _rc dev_id name policy mac
+    AWG_RTC_MODE=""; AWG_RTC_USED=0; AWG_RTC_RETRY=0; AWG_RTC_ERR=""
+    rm -f "$RTC_STATE"
+    _mode=$(webrtc_mode)
+    [ "$_mode" = off ] && return 0
+    if [ "$_mode" = vpn ]; then
+        _tip=$(tun_ip4)
+        if [ -z "$_tip" ]; then
+            AWG_RTC_RETRY=1
+            webrtc_fail "$_mode" error "$IFACE has no IPv4 address yet to recognise its flows by; press Apply again"
+            return 1
+        fi
+    fi
+    _k=$(webrtc_probe 4); _rc=$?
+    if [ $_rc -eq 4 ]; then
+        AWG_RTC_RETRY=1
+        webrtc_fail "$_mode" error "iptables stayed locked by another program; press Apply again"
+        return 1
+    elif [ $_rc -ne 0 ]; then
+        webrtc_fail "$_mode" nomatch "this router's iptables cannot recognise STUN ($_k). Use the «VPN: all traffic» policy for the devices that need it"
+        return 1
+    fi
+    _ipt=${_k#* }; _k=${_k%% *}
+
+    # A chain that could not be emptied: its old rules would stand, and decide, before the new ones.
+    ipt_wait iptables -t mangle -N "$RTC_CHAIN" || ipt_wait iptables -t mangle -F "$RTC_CHAIN" || _rtc_refused $?
+    # Bound for the tunnel already: a listed address, an "all traffic" device keyed by MAC.
+    _rtc_add -m mark --mark "$FWMARK" -j RETURN
+    [ "$_mode" = vpn ] && _rtc_add -m conntrack --ctrepldst "$_tip" -j MARK --set-mark "$FWMARK"
+    # CONFIRMED = not the first packet of its flow (an entry is confirmed when that one leaves).
+    _rtc_add -m conntrack --ctstatus CONFIRMED -j RETURN
+    # Not the Internet: other LAN segments and VLANs, VPN-server clients, overlay networks, the
+    # fake addresses of a local proxy. A camera or a NAS there is watched over WebRTC as well.
+    _rtc_add -d 10.0.0.0/8,100.64.0.0/10,169.254.0.0/16,172.16.0.0/12,192.168.0.0/16,198.18.0.0/15 -j RETURN
+    # A Geo default policy jumps here for every source. "Direct" and "all traffic" devices are not
+    # its business, but those keyed by IP have no RETURN in the main chain — ip rules 97/99 route
+    # them. (Keyed by MAC: a RETURN or the mark stops them before this point.)
+    case "$1" in
+        vpn_geo|vpn_geo_*)
+            if [ -f "$CLIENTS_FILE" ]; then
+                while IFS=',' read -r dev_id name policy mac || [ -n "$dev_id" ]; do
+                    dev_id=$(echo "$dev_id" | tr -d ' '); policy=$(echo "$policy" | tr -d ' '); mac=$(echo "$mac" | tr -d ' ')
+                    [ -n "$dev_id" ] && [ -z "$mac" ] || continue
+                    case "$policy" in direct|vpn_all) _rtc_add -s "$dev_id" -j RETURN ;; esac
+                done < "$CLIENTS_FILE"
+            fi ;;
+    esac
+    # NEW leaves out what a firmware helper expects as part of another session (SIP media). TCP
+    # is here only when bound for the TURN ports, see webrtc_jump.
+    if [ "$_mode" = vpn ]; then set -- -j MARK --set-mark "$FWMARK"; else set -- -j DROP; fi
+    _rtc_add -p udp -m conntrack --ctstate NEW $(webrtc_stun_match 4 "$_k") "$@"
+    _rtc_add -p tcp -m conntrack --ctstate NEW "$@"
+    if [ "$AWG_RTC_RETRY" = 1 ]; then
+        ipt_wait iptables -t mangle -F "$RTC_CHAIN"
+        webrtc_fail "$_mode" error "a rule could not be added (${AWG_RTC_ERR:-no message}); press Apply again"
+        return 1
+    fi
+    echo "$_mode $_k $_ipt" > "$RTC_STATE"
+    AWG_RTC_MODE="$_mode"
+    return 0
+}
+
+# Show one device's UDP, and its TCP to the TURN ports, to RTC_CHAIN. $1 = the chain to jump from,
+# the rest = the device's selector (none = the default policy). In AWG_PRIO the mode vpn needs a third
+# rule: RTC_CHAIN only marks, and what does not leave the table there Xray takes after all.
+webrtc_jump(){
+    local _c="$1" _r _r2=0; shift
+    ipt_wait iptables -t mangle -A "$_c" "$@" -p udp -j "$RTC_CHAIN" \
+        && ipt_wait iptables -t mangle -A "$_c" "$@" -p tcp -m multiport --dports 3478,5349 -j "$RTC_CHAIN"
+    _r=$?
+    if [ "$_c" = "$AWG_PRIO_CHAIN" ] && [ "$(webrtc_live_mode)" = vpn ]; then
+        ipt_wait iptables -t mangle -A "$_c" "$@" -m mark --mark "$FWMARK" -j ACCEPT || _r2=$?
+        [ $_r -ne 0 ] || _r=$_r2
+    fi
+    if [ $_r -eq 0 ]; then AWG_RTC_USED=1; return 0; fi
+    _rtc_refused $_r "$@" && return 0
+    if [ "$_c" = "$AWG_PRIO_CHAIN" ]; then
+        # Said right here: setup_firewall has summed up by now, and the watchdog does not run it.
+        webrtc_gap no-xray 1
+        log_msg "WARNING: WebRTC protection next to Xray does not cover every Geo device — a rule could not be added (${AWG_RTC_ERR:-no message}); press Apply again"
+    else
+        webrtc_gap no-jump 1
+    fi
+    return 1
+}
+
+# Mode of the chain that is really installed, empty = none. From the state file, because
+# setup_xray_priority also runs from the watchdog, in a process that never built the chain.
+webrtc_live_mode(){
+    local _m="" _k="" _rest
+    { read -r _m _k _rest < "$RTC_STATE"; } 2>/dev/null
+    case "$_k" in u32|string) echo "$_m" ;; esac
+}
+
+# Only once nothing jumps to the chain any more: iptables refuses to delete it otherwise.
+webrtc_chain_drop(){
+    iptables -t mangle -F "$RTC_CHAIN" 2>/dev/null
+    iptables -t mangle -X "$RTC_CHAIN" 2>/dev/null
+}
+
+# IPv6 never enters the tunnel, so a STUN exchange over it names the provider whatever happens to
+# IPv4 — and filter-AAAA does not help: a page may name a STUN server by address. While the
+# protection is on, STUN and TURN on their way out over IPv6 are refused and WebRTC falls back to
+# IPv4. For everybody, clients of the router's own VPN servers included: devices are keyed by their
+# IPv4 address, which says nothing about their IPv6. The rules sit in a chain of their own
+# (RTC_CHAIN again, in the IPv6 filter table): one program cannot -C or -D by text a conntrack rule
+# that the other has added (see webrtc_probe), but either can flush a chain and remove a bare jump.
+#
+# Xray in "redirect all" mode takes IPv6 as well: in mangle PREROUTING, and what it has taken never
+# comes to FORWARD. While AWG_PRIO is hooked in ahead of it, the same two matches stand at the top of
+# that table too, with ACCEPT — that ends the table, so Xray's rule does not see what is to be refused
+# further on. (The hook decides, not "is Xray there": it may be away for the moment in which a
+# firewall restart brings us here, and nobody would come back for the missing part.)
+#
+# Called from setup_ipv6_block, i.e. only while IPv6 is enabled on the router, and from
+# webrtc_v6_follow_xray. Needs the IPv4 side in place (webrtc_live_mode) and a device that uses the
+# VPN at all.
+webrtc_v6_sync(){
+    local _need=0 _tb _at _do _k _ipt
+    # Switched on, yet nothing on record: an Apply is building the IPv4 side at this very moment. It
+    # comes here itself when that is done; until then the refusal stays as it is.
+    [ -f "$RTC_STATE" ] || [ "$(webrtc_mode)" = off ] || return 0
+    if [ -n "$(webrtc_live_mode)" ]; then
+        case "$(get_setting awg_default_policy)" in
+            ''|direct) [ -n "$(awk -F, '$3 ~ /^ *vpn_/ { print "y"; exit }' "$CLIENTS_FILE" 2>/dev/null)" ] && _need=1 ;;
+            *)         _need=1 ;;
+        esac
+    fi
+    webrtc_gap no-ipv6 0      # set again below if it comes to that
+    if [ "$_need" = 0 ]; then webrtc_v6_drop; return 0; fi
+    for _tb in filter mangle; do
+        if [ $_tb = filter ]; then
+            _at='FORWARD ! -o br+'; _do='REJECT --reject-with icmp6-adm-prohibited'
+        else
+            _at=PREROUTING; _do=ACCEPT
+            ipt_wait iptables -t mangle -C PREROUTING -j "$AWG_PRIO_CHAIN"
+            case $? in 0|4) ;; *) webrtc_v6_drop mangle; break ;; esac      # 4 = no telling: as if it were there
+        fi
+        ipt_wait ip6tables -t $_tb -C $_at -j "$RTC_CHAIN" \
+            && [ "$(ip6tables -t $_tb -S "$RTC_CHAIN" 2>/dev/null | grep -c -- " -j ${_do%% *}")" = 2 ] && continue
+        webrtc_v6_drop ${_tb#filter}      # for the refusal: both parts
+        if _k=$(webrtc_probe 6); then
+            _ipt=${_k#* }; _k=${_k%% *}
+            ipt_wait ip6tables -t $_tb -N "$RTC_CHAIN"
+            if ipt_wait "$_ipt" -t $_tb -A "$RTC_CHAIN" -p tcp -m multiport --dports 3478,5349 -m conntrack --ctstate NEW -j $_do \
+                && ipt_wait "$_ipt" -t $_tb -A "$RTC_CHAIN" -p udp -m conntrack --ctstate NEW $(webrtc_stun_match 6 "$_k") -j $_do \
+                && ipt_wait ip6tables -t $_tb -I $_at -j "$RTC_CHAIN"; then
+                [ $_tb = mangle ] || log_msg "WebRTC protection: STUN over IPv6 is refused for the whole network (IPv6 does not enter the tunnel) — WebRTC falls back to IPv4"
+                continue
+            fi
+            _k=$IPT_ERR
+            webrtc_v6_drop ${_tb#filter}
+        fi
+        webrtc_gap no-ipv6 1
+        log_msg "WARNING: WebRTC protection covers IPv4 only — the IPv6 rules could not be added (${_k:-no message}), and WebRTC over IPv6 bypasses the VPN. Turn IPv6 off on the router if you do not need it"
+        break
+    done
+    return 0
+}
+
+# Xray has come or gone (seen by the watchdog): the rules next to it follow. The refusal stands only
+# where IPv6 is on, which spares the watchdog the nvram read of setup_ipv6_block.
+webrtc_v6_follow_xray(){
+    ipt_wait ip6tables -C FORWARD ! -o br+ -j "$RTC_CHAIN" && webrtc_v6_sync
+}
+
+# $1 = mangle: only the part next to Xray. It goes first in any case: without the refusal behind it,
+# it would send STUN straight to the provider.
+webrtc_v6_drop(){
+    local _tb _at _n
+    for _tb in ${1:-mangle filter}; do
+        # A table that nobody uses: looking into it would only load its module.
+        if [ -f /proc/net/ip6_tables_names ] && ! grep -qx $_tb /proc/net/ip6_tables_names; then continue; fi
+        [ $_tb = filter ] && _at='FORWARD ! -o br+' || _at=PREROUTING
+        _n=0
+        while [ $_n -lt 10 ] && ipt_wait ip6tables -t $_tb -D $_at -j "$RTC_CHAIN"; do _n=$((_n + 1)); done
+        ip6tables -t $_tb -F "$RTC_CHAIN" 2>/dev/null
+        ip6tables -t $_tb -X "$RTC_CHAIN" 2>/dev/null
+    done
+}
+
 # Append a geo policy's mangle marking rules to AWG_CHAIN, honoring its mode (include/exclude)
 # and exclusion set. $1 = geo policy id; $2.. = the iptables match tokens that scope the rule to
 # one device (e.g. "-m mac --mac-source AA:BB" or "-s 1.2.3.4"), or NOTHING for the default
 # policy. All marking is 0x100 -> RT_TABLE (one tunnel). Verdict per the design table:
 #   include (mode=vpn):   EXC -> direct (RETURN); INC -> VPN (MARK); rest -> direct
 #   exclude (mode=direct): EXC -> VPN (MARK); INC -> direct (RETURN); rest -> VPN (MARK)
+# With the WebRTC protection on, the device's UDP is also shown to RTC_CHAIN, always after EXC, so
+# the policy's exceptions are left alone: protection "vpn" — what include mode would send direct;
+# protection "block" — in both modes, before INC (neither the provider's nor the VPN's address is
+# to get out).
 # A PER-DEVICE call (a selector is present) is TERMINAL: include mode ends with a RETURN so the
 # device's non-matched traffic does NOT fall through to the default-policy rule (which would
 # also route it by the "common" default set). The default-policy call (no selector) is the
@@ -4425,13 +4995,16 @@ emit_geo_rules(){
         # exclude: EXC -> VPN; INC -> direct (terminal RETURN); rest -> VPN (the trailing MARK
         # fully decides the device, so no extra terminal RETURN is needed).
         [ "$have_exc" = 1 ] && iptables -t mangle -A "$AWG_CHAIN" "$@" -m set --match-set "$excset" dst -j MARK --set-mark "$FWMARK"
+        [ "$AWG_RTC_MODE" = block ] && webrtc_jump "$AWG_CHAIN" "$@"
         iptables -t mangle -A "$AWG_CHAIN" "$@" -m set --match-set "$incset" dst -j RETURN
         iptables -t mangle -A "$AWG_CHAIN" "$@" -j MARK --set-mark "$FWMARK"
     else
         # include: EXC -> direct; INC -> VPN; then (per-device only) RETURN so the rest stays
         # direct instead of inheriting the default policy.
         [ "$have_exc" = 1 ] && iptables -t mangle -A "$AWG_CHAIN" "$@" -m set --match-set "$excset" dst -j RETURN
+        [ "$AWG_RTC_MODE" = block ] && webrtc_jump "$AWG_CHAIN" "$@"
         iptables -t mangle -A "$AWG_CHAIN" "$@" -m set --match-set "$incset" dst -j MARK --set-mark "$FWMARK"
+        [ "$AWG_RTC_MODE" = vpn ] && webrtc_jump "$AWG_CHAIN" "$@"
         [ "$#" -gt 0 ] && iptables -t mangle -A "$AWG_CHAIN" "$@" -j RETURN
     fi
     return 0
@@ -4449,15 +5022,25 @@ emit_geo_rules(){
 # Geo priority is include-mode only for now; an exclude-mode policy is left to xray (logged).
 _xray_prio_geo(){
     local pgid="$1"; shift
-    local incset
+    local incset excset _rtc _noexc=""
     incset=$(geo_ipset "$pgid")
     ipset list "$incset" >/dev/null 2>&1 && geo_set_ours "$pgid" "$incset" || return 1
+    # WebRTC protection, placed as in emit_geo_rules: Xray would take the STUN flows otherwise.
+    # "block" comes first, for it covers an exclude-mode policy as well.
+    _rtc=$(webrtc_live_mode)
+    if [ -n "$_rtc" ]; then
+        excset=$(geo_exc_ipset "$pgid")
+        ipset list "$excset" >/dev/null 2>&1 && geo_set_ours "$pgid" "$excset" && _noexc="-m set ! --match-set $excset dst"
+    fi
+    [ "$_rtc" = block ] && webrtc_jump "$AWG_PRIO_CHAIN" "$@" $_noexc
     if [ "$(geo_mode "$pgid")" = direct ]; then
-        log_msg "NOTE: geo policy $pgid is exclude-mode — Xray-priority not applied to it (its traffic keeps using Xray)"
+        case "$_rtc" in block) _rtc=", except STUN: it is dropped" ;; vpn) _rtc=", STUN included" ;; esac
+        log_msg "NOTE: geo policy $pgid is exclude-mode — Xray-priority not applied to it (its traffic keeps using Xray$_rtc)"
         return 1
     fi
     iptables -t mangle -A "$AWG_PRIO_CHAIN" "$@" -m set --match-set "$incset" dst -j MARK --set-mark "$FWMARK"
     iptables -t mangle -A "$AWG_PRIO_CHAIN" "$@" -m set --match-set "$incset" dst -j ACCEPT
+    [ "$_rtc" = vpn ] && webrtc_jump "$AWG_PRIO_CHAIN" "$@" $_noexc
     # Per-device only (a selector was passed): RETURN the device's NON-geo traffic so it can't
     # inherit a vpn_all default blanket below and be forced into the tunnel — it keeps going to
     # Xray/direct, exactly as emit_geo_rules does for the main chain. The default-geo case (no
@@ -4472,6 +5055,7 @@ setup_xray_priority(){
         cleanup_xray_priority
         return 0
     fi
+    webrtc_gap no-xray 0      # the chain is built anew
 
     local lan_net endpoint srv_net default_policy
     lan_net=$(get_lan_net); endpoint=$(get_endpoint)
@@ -4486,6 +5070,7 @@ setup_xray_priority(){
     iptables -t mangle -A "$AWG_PRIO_CHAIN" -m addrtype --dst-type LOCAL -j RETURN
     [ -n "$lan_net" ] && iptables -t mangle -A "$AWG_PRIO_CHAIN" -d "$lan_net" -j RETURN
     [ -n "$srv_net" ] && iptables -t mangle -A "$AWG_PRIO_CHAIN" -d "$srv_net" -j RETURN 2>/dev/null
+    blk_prio_rules
     # AWG-SERVER PEERS defer to their OWN Xray control (the per-peer «bypass Xray» option,
     # amneziawg_server.sh, default OFF) — never let this LAN-device chain force a peer into the
     # tunnel and override that choice. Peers ride the client engine (their IPs land in
@@ -4544,9 +5129,553 @@ setup_xray_priority(){
 }
 
 cleanup_xray_priority(){
+    webrtc_gap no-xray 0      # nothing is missing from a chain that is not needed
     ipt_drain -t mangle -D PREROUTING -j "$AWG_PRIO_CHAIN"
     iptables -t mangle -F "$AWG_PRIO_CHAIN" 2>/dev/null
     iptables -t mangle -X "$AWG_PRIO_CHAIN" 2>/dev/null
+}
+
+# --- Blocking: lists that go nowhere (awg_blk_*, 1.5.33) ---
+# ONE set of lists for the whole home, apart from the Geo policies:
+#   names      dnsmasq answers "no such name" itself (local=/name/, everything below it included).
+#              The router's DNS cannot tell devices apart, so a name is blocked for all of them or
+#              for none — the reason why this is no channel of a policy.
+#   addresses  FORWARD refuses what leaves the home for the set awg_blk, ahead of every ACCEPT, so an
+#              open connection is cut as well (unless the router's hardware already carries it past
+#              netfilter: that one runs to its end). Only addresses the user or a CIDR list names: a blocked NAME
+#              is never turned into addresses. A CDN address serves thousands of sites; a common ad
+#              list blocked that way took mail.google.com and vk.com with it (17 % of ordinary hosts
+#              lost all their addresses).
+# "Never block" (awg_blk_allow) is stronger than both and says nothing about the route.
+# In force only while the tunnel runs, like every rule of ours.
+
+# Is anything on the block lists? ("Never block" alone blocks nothing.)
+blk_in_use(){
+    local _k
+    grep -q awg_blk_ "$SETTINGS" 2>/dev/null || return 1
+    [ "$(get_setting awg_blk_off)" = 1 ] && return 1      # paused: the lists stay in the settings
+    for _k in v2fly v2fly_ip domains ips urls; do [ -n "$(get_setting "awg_blk_$_k")" ] && return 0; done
+    return 1
+}
+
+# Are names being blocked right now?
+blk_names_live(){
+    local _n="" _x
+    { read -r _n _x < "$BLK_STATE"; } 2>/dev/null
+    case "$_n" in ''|0|*[!0-9]*) return 1 ;; esac
+    [ -f "$DNSMASQ_AWG_CONF" ]
+}
+
+# How many names this router takes. dnsmasq before 2.86 (386.5-386.8, 388.1) looks through all of
+# them on every query: 20 000 names cost it ten times the time of an answer. RAM counts twice, here
+# and in dnsmasq: about 45 MB while 200 000 names are sorted, then 15 MB for good. Under strict memory
+# accounting (see box_is_roomy) only a fraction of the RAM may still be committed: one step down.
+blk_cap(){
+    local _kb _mid=100000 _big=250000
+    dnsmasq --version 2>/dev/null | awk 'NR == 1 { split($3, a, "."); sub(/[^0-9].*$/, "", a[2]); ok = (a[1] + 0 > 2 || (a[1] + 0 == 2 && a[2] + 0 >= 86)) } END { exit !ok }' \
+        || { echo 5000; return; }
+    _kb=$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+    [ "$(awk '{print $1; exit}' /proc/sys/vm/overcommit_memory 2>/dev/null)" = 2 ] && { _mid=20000; _big=100000; }
+    if [ "${_kb:-0}" -lt 393216 ]; then echo 20000; elif [ "$_kb" -lt 786432 ]; then echo $_mid; else echo $_big; fi
+}
+
+# The user's own fields, read like a list, so that an address typed among the names (or the other
+# way round) is understood: own.d / own.c = to block, allow.d / allow.c = "Never block", names and
+# addresses. $1 = work directory; $2 = "quiet": what cannot be read has been reported elsewhere.
+blk_own_lists(){
+    local _f _v4 _dom _v6 _bad _x _n6=0 _nb=0
+    true 2>/dev/null > "$1/own"; true 2>/dev/null > "$1/allow"
+    for _f in domains ips allow; do
+        _v4=$(get_setting "awg_blk_$_f")
+        # Cut by the firmware, a value ends in the middle of an entry, and half a name is another name.
+        setting_is_cut "awg_blk_$_f" "$_v4" && _v4=${_v4%,*}
+        [ "$_f" = allow ] || _f=own
+        [ -z "$_v4" ] || printf '%s\n' "$_v4" | tr ',' '\n' >> "$1/$_f"
+    done
+    for _f in own allow; do
+        classify_user_list "$1/$_f" "$1/$_f.d" "$1/$_f.c" > "$1/$_f.n"
+        { read -r _v4 _dom _v6 _bad _x < "$1/$_f.n"; } 2>/dev/null
+        _n6=$((_n6 + ${_v6:-0})); _nb=$((_nb + ${_bad:-0}))
+    done
+    [ $((_n6 + _nb)) -eq 0 ] || [ "$2" = quiet ] || log_msg "WARNING: the block lists: $_n6 IPv6 address(es) (not supported) and $_nb unreadable entry(ies) among those you typed are ignored"
+}
+
+# The chosen lists that have nothing on the drive: still being downloaded, the download failed, or there is
+# no list of that name.
+blk_missing(){
+    local _k _u _o=""
+    for _k in $(get_setting awg_blk_v2fly | tr ',' ' '); do
+        _k=$(printf '%s' "$_k" | sed 's/[^A-Za-z0-9_.!-]//g')
+        [ -z "$_k" ] || [ -s "$GEO_DIR/domains/v2fly_${_k}.txt" ] || _o="$_o $_k"
+    done
+    for _k in $(selected_geoip blk); do [ -s "$GEO_DIR/geoip/v2fly_${_k}.cidr" ] || _o="$_o geoip:$_k"; done
+    for _u in $(policy_urls blk); do
+        _k=$(url_key "$_u")
+        [ -s "$GEO_DIR/domains/userurl_${_k}.txt" ] || [ -s "$GEO_DIR/geoip/userurl_${_k}.cidr" ] && blk_url_ok "$_k" || _o="$_o $_u"
+    done
+    echo "${_o# }"
+}
+
+# From the block lists to dnsmasq lines: $1/block (local=/…/ and server=/…/#), $1/marks ("B|A<TAB>name"
+# for each name on them), $1/stat ("<names in force> <left out by the limit> <bare zones> <malformed>
+# <names kept reachable against the user's entry>"). $1 = work directory, $2 = the limit.
+# Whose word counts for a name:
+#   - the user's own entries, for the name and everything below it, until a more exact entry of
+#     theirs; of two equal ones "Never block" wins. Like them, only stronger: the names this router
+#     must be able to resolve (dns_ok, the watchdog's hosts, the VPN servers of all profiles);
+#   - where the user says nothing, the most exact name of the lists; a list's own exception wins a tie.
+# A line is written only where the answer changes on the way down, so no name ever gets both kinds:
+# which of the two would win depends on dnsmasq's version. A name without a dot is a whole zone (the
+# GeoSite category "category-ru" holds "ru" and "moscow") and is never blocked. The limit is applied
+# while reading, that is where the memory goes; the user's own names come first and do not count.
+# A big result is kept in $GEO_DIR/.blk for the next Apply, most of which change something else: 200 000
+# names take a router's processor some fifteen seconds. blk_warm gets here without the lock, so what is kept is
+# exchanged as a whole, and whoever has copied it asks once more whether it was still the same.
+blk_names(){
+    local _d="$1" _cap="$2" _n _f _keys _sig _c="$GEO_DIR/.blk"
+    _keys=$(policy_url_keys blk)
+    {
+        printf '%s\n' quad9.net dns.msftncsi.com        # the second: what the firmware asks to see whether the WAN is up
+        watchdog_hosts | tr ' ' '\n'
+        for _n in $(profile_configured_slots); do pf_slot_get "$_n" peer_endpoint; done | sed 's/:[0-9]*$//'
+    } | awk '/[A-Za-z]/ && !/:/ { print $1 }' > "$_d/guard"
+    set -- kind=G "$_d/guard"
+    [ -f "$_d/allow.d" ] && set -- "$@" kind=A "$_d/allow.d"
+    [ -f "$_d/own.d" ] && set -- "$@" kind=O "$_d/own.d"
+    for _n in $_keys; do _f="$GEO_DIR/domains/userurl_${_n}.exc"; [ -f "$_f" ] && set -- "$@" kind=a "$_f"; done
+    set -- "$@" kind=B
+    for _n in $(get_setting awg_blk_v2fly | tr ',' ' '); do
+        _n=$(printf '%s' "$_n" | sed 's/[^A-Za-z0-9_.!-]//g')                # same charset as geo_union_geosite
+        _f="$GEO_DIR/domains/v2fly_${_n}.txt"; [ -n "$_n" ] && [ -f "$_f" ] && set -- "$@" "$_f"
+    done
+    for _n in $_keys; do _f="$GEO_DIR/domains/userurl_${_n}.txt"; [ -f "$_f" ] && blk_url_ok "$_n" && set -- "$@" "$_f"; done
+    _sig=$({ echo "$AWG_VERSION $_cap"; for _f in "$@"; do case "$_f" in kind=*) echo "$_f" ;; *) echo; cat "$_f" ;; esac; done; } | md5sum | awk '{print $1}')
+    if [ -n "$_sig" ] && [ "$(cat "$_c/sig" 2>/dev/null)" = "$_sig" ] \
+       && cp "$_c/block" "$_c/marks" "$_c/stat" "$_d/" 2>/dev/null && blk_names_whole "$_d" \
+       && [ "$(cat "$_c/sig" 2>/dev/null)" = "$_sig" ]; then return 0; fi
+    rm -f "$_d/block" "$_d/marks" "$_d/stat"
+    LC_ALL=C awk -v cap="$_cap" -v marks="$_d/marks" -v stat="$_d/stat" '
+        # W = the word of the user on d ("A" leave alone, "O" block), else V = that of the lists ("a", "B")
+        function look(d,   j) {
+            W = ""; V = ""
+            while (1) {
+                if (d in own) { W = own[d]; return }
+                if (V == "" && (d in lst)) V = lst[d]
+                if (!(j = index(d, "."))) return
+                d = substr(d, j + 1)
+            }
+        }
+        function shut() { return (W != "") ? (W == "O") : (V == "B") }
+        function out(k,   s) { if (L[k] == "") return; s = (k == "B") ? "local=/" L[k] : "server=/" L[k] "#"; print s; bytes += length(s) + 1; L[k] = "" }
+        function put(k, d) { if (length(L[k]) + length(d) + 12 > 1000) out(k); L[k] = L[k] d "/"; print k "\t" d > marks }
+        {
+            d = tolower($1); sub(/:@.*$/, "", d); sub(/^\.+/, "", d); sub(/\.+$/, "", d)
+            if (d == "") next
+            if (d ~ /[^a-z0-9._-]/ || d ~ /\.\./ || length(d) > 253) { bad++; next }
+            if (length(d) > 63) { m = split(d, p, "."); for (i = 1; i <= m; i++) if (length(p[i]) > 63) { bad++; next } }
+            if (kind == "G" || kind == "A") {
+                if (!(d in own)) N[++n] = d
+                own[d] = "A"; if (kind == "G") guard[d] = 1
+                next
+            }
+            if (!index(d, ".")) { if (kind != "a") zone++; next }
+            if (d in own) { if (kind == "O" && (d in guard)) kept = kept " " d; next }
+            if (kind == "O") { own[d] = "O"; N[++n] = d; next }
+            if (d in lst) next
+            if (cap + 0 > 0 && c >= cap + 0) { left++; next }
+            lst[d] = kind; N[++n] = d; c++
+        }
+        END {
+            for (i = 1; i <= n; i++) {
+                d = N[i]; look(d); s = shut(); w = 0
+                if ((j = index(d, ".")) > 0) { look(substr(d, j + 1)); w = shut() }
+                if (s == w) continue
+                if (s) { live++; put("B", d) } else put("A", d)
+            }
+            # The sign for browsers that somebody filters names here: Firefox then does not switch to its own
+            # DNS by itself, past this router.
+            look("use-application-dns.net"); if (live && W == "" && V == "") put("B", "use-application-dns.net")
+            out("B"); out("A")
+            print (live + 0) " " (left + 0) " " (zone + 0) " " (bad + 0) kept > stat
+            print bytes + 0 > stat
+        }' "$@" > "$_d/block"
+    blk_names_whole "$_d" || { rm -f "$_d/stat"; return 1; }
+    [ "$(wc -c < "$_d/block")" -lt 100000 ] || { mkdir -p "$_d/keep" && cp "$_d/block" "$_d/marks" "$_d/stat" "$_d/keep/" 2>/dev/null \
+        && blk_names_whole "$_d/keep" && echo "$_sig" > "$_d/keep/sig"; } || rm -rf "$_d/keep"
+    rm -rf "$_c"
+    [ ! -d "$_d/keep" ] || { mv "$_d/keep" "$_c"; rm -rf "$_c/keep"; }      # it is in there when another run was faster
+    return 0
+}
+
+# Did all of it get onto the drive? (awk and cp of BusyBox do not complain about a full one.)
+blk_names_whole(){ [ -f "$1/stat" ] && [ "$(sed -n 2p "$1/stat")" = "$(wc -c 2>/dev/null < "$1/block" | tr -d ' ')" ]; }
+
+# The slow part ahead of time and BEFORE the lock is taken. A full rebuild takes the rules down first, and until the
+# marking ones are back every device goes past the VPN: working out 100 000 names in between made that gap four times as
+# long. And a Stop that finds the lock taken gives up after 30 s. The caller asks is_running again once it has the lock.
+# GS_BUILT = the categories are extracted, setup_firewall need not do it a second time.
+GS_BUILT=""
+blk_warm(){
+    local _d
+    dnsreload_self; _d="$GEO_DIR/.conf.w${DR_SELF:-$$}"
+    GS_BUILT=""
+    blk_in_use || return 0
+    build_geosite_domains; GS_BUILT=1
+    if mkdir -p "$_d" 2>/dev/null; then blk_own_lists "$_d" quiet; blk_names "$_d" "$(blk_cap)"; fi
+    rm -rf "$_d"
+}
+
+# dnsmasq does not come up, and the block lists are by far the biggest part of its conf: they go, the rest
+# stays. rc 1 = there are none in it.
+blk_conf_strip(){
+    local _t="$DNSMASQ_AWG_CONF.nb" _e='^(local=/|server=/.*/#$)' _a _b _c _d _f _m _i _w
+    grep -q '^local=/' "$DNSMASQ_AWG_CONF" 2>/dev/null || return 1
+    grep -vE "$_e" "$DNSMASQ_AWG_CONF" 2>/dev/null > "$_t"
+    [ -s "$_t" ] && [ "$(grep -c '' "$_t")" = "$(grep -cvE "$_e" "$DNSMASQ_AWG_CONF")" ] || { rm -f "$_t"; return 1; }
+    mv "$_t" "$DNSMASQ_AWG_CONF" || return 1
+    { read -r _a _b _c _d _f _m _i _w < "$BLK_STATE"; } 2>/dev/null && echo "0 $_b $_c $_d $_f $_m $_i error" > "$BLK_STATE"
+    log_msg "ERROR: dnsmasq does not come up with the block lists (out of memory?) — taken out of its config: names are not blocked, everything else stays"
+    awg_incident "dnsmasq did not come up with the block lists — taken out of its config"
+}
+
+# "<name><TAB><set>…" pairs without the names dnsmasq is going to deny: they would never fill a set,
+# and the pre-resolve would ask for them in vain. One stays all the same when it still has to give
+# its set to an allowed name below it. $1 = marks (not empty: awk tells the files apart by it), $2 = pairs.
+blk_drop_covered(){
+    awk -F'\t' '
+        FILENAME == ARGV[1] {
+            M[$2] = $1; if ($1 != "A") next
+            q = $2; while ((j = index(q, ".")) > 0) { q = substr(q, j + 1); K[q] = 1 }
+            next
+        }
+        {
+            d = q = tolower($1)
+            while (1) {
+                if (q in M) { if (M[q] == "B" && !(d in K)) next; break }
+                if (!(j = index(q, "."))) break
+                q = substr(q, j + 1)
+            }
+            print
+        }' "$1" "$2"
+}
+
+# Which of the names in file $1 (one per line) does our own conf deny? Prints "<name><TAB><the entry
+# that does it>". One pass over the conf, however many names are asked.
+blk_covers(){
+    [ -s "$1" ] && [ -f "$DNSMASQ_AWG_CONF" ] || return 0
+    awk '
+        FILENAME == ARGV[1] {
+            if ($1 == "") next
+            N[++n] = $1; q = tolower($1)
+            while (1) { T[q] = ""; if (!(j = index(q, "."))) break; q = substr(q, j + 1) }
+            next
+        }
+        /^(local|server)=\// { m = split($0, f, "/"); k = ($0 ~ /^local/) ? "B" : "A"; for (i = 2; i < m; i++) if (f[i] in T) T[f[i]] = k }
+        END {
+            for (i = 1; i <= n; i++) {
+                q = tolower(N[i])
+                while (T[q] == "" && (j = index(q, ".")) > 0) q = substr(q, j + 1)
+                if (T[q] == "B") print N[i] "\t" q
+            }
+        }' "$1" "$DNSMASQ_AWG_CONF"
+}
+
+# The address side: fills awg_blk (to refuse) and awg_blk_x (never to refuse: the user's addresses and
+# all private ranges — lists of bogus networks name 10.0.0.0/8, and behind the WAN or the tunnel that is
+# somebody's modem or DNS server). $1 = work directory, $2 = capacity. rc 0 = both are ready, 1 = there
+# is no address to block, 2 = failed (journalled).
+blk_sets(){
+    local _d="$1" _max="$2" _s _f _k _err
+    set --
+    [ -s "$_d/own.c" ] && set -- "$_d/own.c"
+    for _k in $(selected_geoip blk); do _f="$GEO_DIR/geoip/v2fly_${_k}.cidr"; [ -s "$_f" ] && set -- "$@" "$_f"; done
+    for _k in $(policy_url_keys blk); do _f="$GEO_DIR/geoip/userurl_${_k}.cidr"; [ -s "$_f" ] && blk_url_ok "$_k" && set -- "$@" "$_f"; done
+    [ $# -gt 0 ] || return 1
+    # Every entry says "timeout 0" itself and stays. As the default of the SET a 0 would make the kernel look for
+    # expired entries every second, with 86400 it does so every three minutes (IPSET_GC_PERIOD).
+    for _s in "$BLK_ALLOW_SET" "$BLK_SET"; do
+        ipset destroy "${_s}_t" 2>/dev/null
+        # The live set exists from the start (empty), so that the first build is a swap as well: a
+        # rename tells the pre-resolve that the Geo sets are new (ipset_commit_staged).
+        ipset list "$_s" -t >/dev/null 2>&1 || _err=$(ipset create "$_s" hash:net family inet hashsize 1024 maxelem 8192 timeout 86400 2>&1)
+        ipset list "$_s" -t >/dev/null 2>&1 && register_owned_set "$_s" \
+            && _err=$(ipset create "${_s}_t" hash:net family inet hashsize 1024 maxelem "$_max" timeout 86400 2>&1) && register_owned_set "${_s}_t" && continue
+        log_msg "ERROR: ipset $_s could not be created — addresses are not blocked${_err:+: $_err}"
+        return 2
+    done
+    { printf '%s\n' 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3
+      [ -f "$_d/allow.c" ] && cat "$_d/allow.c"; } | ipv4_restore_lines "${BLK_ALLOW_SET}_t" | ipset restore -! 2>/dev/null
+    for _f in "$@"; do ipset_load_file "$_f" "${BLK_SET}_t"; done
+    # The exceptions first, and only with the private ranges in them: a refusal without them is worse than none.
+    if ipset test "${BLK_ALLOW_SET}_t" 192.168.1.1 >/dev/null 2>&1 \
+       && ipset_commit_staged "$BLK_ALLOW_SET" "${BLK_ALLOW_SET}_t" && ipset_commit_staged "$BLK_SET" "${BLK_SET}_t"; then
+        _k=$(ipset list "$BLK_SET" -t 2>/dev/null | awk '/Number of entries/{print $NF}')
+        [ "${_k:-0}" -ge "$_max" ] 2>/dev/null && log_msg "WARNING: the block list holds more addresses than this router takes ($_max) — the rest is not blocked"
+        return 0
+    fi
+    log_msg "ERROR: the block list's addresses could not be loaded — addresses are not blocked"
+    return 2
+}
+
+# Is a connection to this address refused?
+blk_refuses(){
+    [ -f "$BLK_ON" ] && ipset test "$BLK_SET" "$1" >/dev/null 2>&1 && ! ipset test "$BLK_ALLOW_SET" "$1" >/dev/null 2>&1
+}
+
+# Where does the jump to our chain stand in FORWARD? 0 = above every ACCEPT, 1 = nowhere, 3 = below one,
+# 2 = cannot tell (the lock). One listing: -C knows nothing of the order, and with the chain gone it
+# answers 2 as well.
+blk_hook_state(){
+    iptables -S FORWARD 2>/dev/null | awk -v c="$BLK_CHAIN" '
+        /^-P / { ok = 1; next }
+        { sub(/ +$/, "") }                  # old versions end their lines with a blank
+        $NF == c { hit = 1; exit }
+        / -j ACCEPT$/ { above = 1 }
+        END { exit (hit ? (above ? 3 : 0) : (ok ? 1 : 2)) }'
+}
+
+# The chain and the jump at the top of FORWARD, in ONE commit: all of it or nothing — no gap, no
+# half-built chain. rc 1 = it could not be done, the tool's answer is in BLK_ERR.
+blk_fw_apply(){
+    local _n=0 _rc _del _tool=iptables-restore
+    true 2>/dev/null > "$BLK_ON"
+    while :; do
+        iptables -C FORWARD $BLK_JUMP 2>/dev/null; _rc=$?; _del=""
+        [ $_rc -eq 0 ] && _del="-D FORWARD $BLK_JUMP"
+        if [ $_rc -ge 4 ]; then
+            BLK_ERR="another program holds the iptables lock"
+        else
+            BLK_ERR=$({ echo '*filter'; echo ":$BLK_CHAIN - [0:0]"
+                echo "-A $BLK_CHAIN -m set --match-set $BLK_ALLOW_SET dst -j RETURN"
+                echo "-A $BLK_CHAIN -p tcp -j REJECT --reject-with tcp-reset"
+                echo "-A $BLK_CHAIN -j REJECT"
+                [ -n "$_del" ] && echo "$_del"
+                echo "-I FORWARD 1 $BLK_JUMP"; echo COMMIT
+              } | "$_tool" --noflush 2>&1) && return 0
+        fi
+        # The one on PATH may be Entware's; with this one the firmware builds its own firewall.
+        [ -x /usr/sbin/iptables-restore ] && _tool=/usr/sbin/iptables-restore
+        _n=$((_n + 1)); [ $_n -ge 4 ] && return 1
+        sleep 1
+    done
+}
+
+blk_fw_drop(){
+    [ -f "$BLK_ON" ] || return 0
+    local _n=0 _rc=0
+    while [ $_n -lt 5 ]; do ipt_wait iptables -D FORWARD $BLK_JUMP; _rc=$?; [ $_rc -eq 0 ] || break; _n=$((_n + 1)); done
+    # The lock stayed taken, the jump is still there. It is harmless, the caller empties the sets; the next round takes
+    # it away. Its chain keeps its rules: the next start finds the jump in place and looks no further, and over a chain
+    # flushed here (the lock had just been let go) nothing would be refused any more, with no word about it.
+    [ $_rc -eq 4 ] && return 0
+    ipt_wait iptables -F "$BLK_CHAIN"; ipt_wait iptables -X "$BLK_CHAIN"
+    rm -f "$BLK_ON"
+    return 0
+}
+
+# setup_firewall: bring FORWARD in line with what blk_sets ($1 = its rc) has made ready. Leaves the
+# word for BLK_STATE in BLK_IP: ok | error | - (no address to block).
+blk_fw_sync(){
+    BLK_IP=-
+    if [ "$1" = 0 ]; then
+        BLK_IP=ok
+        { [ -f "$BLK_ON" ] && blk_hook_state; } || blk_fw_apply || {
+            BLK_IP=error; blk_fw_drop
+            # A lock is let go one day: the flag stays, and the next round of the watchdog installs the rule.
+            case "$BLK_ERR" in *"iptables lock"*|*"xtables lock"*|*"temporarily unavailable"*) true 2>/dev/null > "$BLK_ON" ;; esac
+            log_msg "ERROR: the rule that refuses blocked addresses could not be installed: ${BLK_ERR:-no message}"
+        }
+    else
+        [ "$1" = 1 ] || BLK_IP=error
+        blk_fw_drop
+    fi
+    return 0
+}
+
+# Back to the top, if it is not there: a firmware firewall restart wipes the filter table, and the
+# accepts of the tunnel (heal_base_rules) and of the server (srv_setup_firewall) are inserted above.
+# $1 = who asks, for the journal; empty = the caller has just put its own rules on top, nothing to report.
+blk_fw_heal(){
+    local _s _st _w
+    [ -f "$BLK_ON" ] || return 0
+    blk_hook_state; _s=$?
+    [ $_s -eq 2 ] && { sleep 1; blk_hook_state; _s=$?; }
+    case $_s in 0) return 0 ;; 2) return 1 ;; esac
+    if ! blk_fw_apply; then
+        log_msg "WARNING: the rule that refuses blocked addresses is missing and could not be put back: ${BLK_ERR:-no message}"
+        return 1
+    fi
+    # An Apply that found the lock taken all the time has written "error": over with that.
+    _st=$(cat "$BLK_STATE" 2>/dev/null)
+    case "$_st" in *" error ok"|*" error -"|*" error error") _w=${_st##* }; echo "${_st% error *} ok $_w" > "$BLK_STATE" ;; esac
+    [ $_s -eq 1 ] && [ -n "$1" ] && log_msg "The rule that refuses blocked addresses was gone (firmware firewall restart?) — back in place [$1]"
+    return 0
+}
+
+# Next to a transparent Xray: what is blocked must not be carried out by it. For every device, so before
+# the chain looks at devices. Marked as well as accepted: should the rule in FORWARD be missing for a
+# moment, the packet leaves through the tunnel, not past it.
+blk_prio_rules(){
+    local _m="-m set ! --match-set $BLK_ALLOW_SET dst -m set --match-set $BLK_SET dst"
+    [ -f "$BLK_ON" ] || return 0
+    iptables -t mangle -A "$AWG_PRIO_CHAIN" $_m -j MARK --set-mark "$FWMARK" \
+        && iptables -t mangle -A "$AWG_PRIO_CHAIN" $_m -j ACCEPT
+}
+
+# The names of list file $1 -> "<name><TAB><set $2>" pairs, with "<TAB>o" behind those of the user's own fields and
+# files. Comments, "*.", "+." or a dot in front, a dot at the end and the ":@attr" of v2fly go; a name dnsmasq cannot
+# read is left out here, or it would take the whole part of the conf with it. One awk per file, no fork per name.
+ds_pairs(){
+    local _own=""
+    case "$1" in */custom_*|*/usercustom_*|*/excustom_*) _own='\to' ;; esac
+    awk -v set="$2" -v own="$_own" '
+        {
+            d = $0; gsub(/[ \r]/, "", d)
+            if (d == "" || substr(d, 1, 1) == "#") next
+            sub(/^[*+]?\./, "", d); sub(/:@[^ ]*$/, "", d); sub(/\.$/, "", d)
+            if (d == "" || d ~ /[^a-zA-Z0-9._-]/) next
+            if (length(d) > 63) { n = split(d, p, "."); for (i = 1; i <= n; i++) if (length(p[i]) > 63) next; if (length(d) > 253) next }
+            print d "\t" set own
+        }' "$1"
+}
+
+# "<name><TAB><set>[<TAB>o]" pairs, sorted ("o" = typed by the user, not off a list) -> ipset= lines,
+# each name on ONE of them. $1 = the sets: "<set> <policy id> <inc|exc> …".
+# dnsmasq looks at the most exact entry of a name and at no other, so an entry has to say everything
+# that holds for its name. Two things used to be lost (until 1.5.32):
+#   - with several policies, the sets of a policy that knows only a parent: www.youtube.com among the
+#     exclusions of one tab took it out of the lists of every other tab that has youtube.com;
+#   - an exclusion that names a parent of what a LIST names: with ya.ru excluded, mail.ya.ru off a list
+#     still went the list's way. (An entry of the user's own that is more exact stays as it is.)
+# Linear in the number of names (the old grouping took 5 s for 20 000 on a PC, this one 0.1 s).
+ds_group(){
+    LC_ALL=C awk -F'\t' -v pol="$1" '
+        # What the entry of c says about the policies still open for the current name (number k). done: settled;
+        # half: a set off a list is there, only an exclusion further up can still join it.
+        function take(c, first,   n, i, p) {
+            r++; n = split(S[c], a, ",")
+            for (i = 1; i <= n; i++) { p = P[a[i]]; if (X[a[i]]) { hx[p] = r; sx[p] = a[i] } else { hm[p] = r; sm[p] = a[i] } }
+            for (i = 1; i <= n; i++) {
+                p = P[a[i]]; if (at[p] == r) continue; at[p] = r
+                if (done[p] == k) continue
+                if (half[p] != k) {
+                    if (!first) { if (hm[p] == r) add = add "," sm[p]; if (hx[p] == r) add = add "," sx[p] }
+                    if (nx && hx[p] != r && !((c, p) in O)) { half[p] = k; continue }
+                } else if (hx[p] == r) add = add "," sx[p]
+                else if (!((c, p) in O)) continue
+                done[p] = k; h++
+            }
+        }
+        function sorted(s,   n, i, j, v) {
+            n = split(s, a, ",")
+            for (i = 2; i <= n; i++) { v = a[i]; for (j = i - 1; j > 0 && a[j] > v; j--) a[j + 1] = a[j]; a[j + 1] = v }
+            s = a[1]; for (i = 2; i <= n; i++) s = s "," a[i]
+            return s
+        }
+        function out(s) { print "ipset=/" L[s] s; L[s] = ""; C[s] = 0 }
+        BEGIN {
+            n = split(pol, b, " ")
+            for (i = 1; i < n; i += 3) { P[b[i]] = b[i + 1]; X[b[i]] = (b[i + 2] == "exc"); if (!(b[i + 1] in Q)) { Q[b[i + 1]] = 1; np++ } }
+        }
+        {
+            d = tolower($1); if (X[$2]) nx = 1
+            if (!(d in S)) S[d] = $2; else if (index("," S[d] ",", "," $2 ",") == 0) S[d] = S[d] "," $2
+            if ($3 == "o") O[d, P[$2]] = 1
+        }
+        END {
+            for (d in S) {
+                s = S[d]
+                if (np > 1 || nx) {
+                    k++; h = 0; add = ""; take(d, 1); up = d
+                    while (h < np && (j = index(up, ".")) > 0) { up = substr(up, j + 1); if (up in S) take(up, 0) }
+                    if (add != "") s = sorted(s add)
+                }
+                # dnsmasq reads a line into 1024 characters; what is longer it cuts, and then fails.
+                if (C[s] > 0 && 8 + length(L[s]) + length(d) + length(s) > 1024) out(s)
+                L[s] = L[s] d "/"; C[s]++
+                if (C[s] >= 20) out(s)
+            }
+            for (s in C) if (C[s] > 0) out(s)
+        }'
+}
+
+# Put the conf together from its parts in directory $1 (aaaa, ipset, block, tdns), each tested on its
+# own by the dnsmasq that is going to load it: one it does not take (filter-AAAA before 2.87, a bad
+# line in a list) costs that part, not the others and never the home's DNS. AWG_CONF_DROPPED = the
+# parts left out; each is kept for diagnosis as <conf>.bad.<part>. The live conf changes in one move:
+# dnsmasq may be restarted by the firmware at any moment, also between two lines. rc 1 = it could not
+# be written, the old one stands.
+awg_conf_assemble(){
+    local _p _err _test=0 _want _got
+    AWG_CONF_DROPPED=""
+    which dnsmasq >/dev/null 2>&1 && _test=1
+    rm -f "$DNSMASQ_AWG_CONF".bad.*
+    echo "# AmneziaWG domain routing - auto-generated" 2>/dev/null > "$1/conf"
+    _want=$(wc -c 2>/dev/null < "$1/conf")
+    for _p in aaaa ipset block tdns; do
+        [ -s "$1/$_p" ] || continue
+        if [ $_test = 1 ] && ! _err=$(dnsmasq --test --conf-file="$1/$_p" 2>&1); then
+            AWG_CONF_DROPPED="$AWG_CONF_DROPPED $_p"
+            cp "$1/$_p" "${DNSMASQ_AWG_CONF}.bad.$_p" 2>/dev/null
+            log_msg "ERROR: dnsmasq does not take the '$_p' part of our config, left out this round (DNS/DHCP preserved): $(echo "$_err" | tr '\n' ' ')"
+            continue
+        fi
+        cat "$1/$_p" 2>/dev/null >> "$1/conf"
+        _want=$((_want + $(wc -c < "$1/$_p")))
+    done
+    _got=$(wc -c 2>/dev/null < "$1/conf")
+    [ "${_got:-0}" -gt 0 ] && [ "$_got" -eq "$_want" ] && mv "$1/conf" "$DNSMASQ_AWG_CONF" && return 0
+    log_msg "ERROR: $DNSMASQ_AWG_CONF could not be written (is the USB drive full?) — the domain rules stay as they were"
+    return 1
+}
+
+# Have dnsmasq read file $1: a conf-file= line in the user's dnsmasq.conf.add, once. By way of a copy
+# that is looked at first: appended blindly, the line stuck to a last line without a line break, and on
+# a full /jffs half of it got through — either way dnsmasq refuses to start, and the home has no DNS.
+dnsmasq_include_add(){
+    local _t="$DNSMASQ_INCLUDE.awgadd"
+    grep -qxF "conf-file=$1" "$DNSMASQ_INCLUDE" 2>/dev/null && return 0
+    { [ -f "$DNSMASQ_INCLUDE" ] && awk 1 "$DNSMASQ_INCLUDE"; echo "conf-file=$1"; } 2>/dev/null > "$_t"
+    if [ "$(tail -n 1 "$_t" 2>/dev/null)" = "conf-file=$1" ] \
+       && [ "$(wc -l < "$_t")" -gt "$(cat "$DNSMASQ_INCLUDE" 2>/dev/null | wc -l)" ] && mv "$_t" "$DNSMASQ_INCLUDE"; then
+        return 0
+    fi
+    rm -f "$_t"
+    log_msg "ERROR: $DNSMASQ_INCLUDE could not be written (is /jffs full?) — the domain rules are not loaded"
+    return 1
+}
+
+# The opposite: no line that names file $1 is left. A fixed string (the path has dots in it, any character
+# to a regex). Whether the copy is good is asked of the copy, not of grep: with ours as the ONLY line there
+# is nothing to print, grep says 1, and the line used to stay behind, naming a file that was gone — fatal
+# for the firmware's dnsmasq. On a full /jffs half a copy would cost the user lines of their own.
+# rc 1 = it is still in there.
+dnsmasq_include_del(){
+    local _t="$DNSMASQ_INCLUDE.awgdel"
+    grep -qF "$1" "$DNSMASQ_INCLUDE" 2>/dev/null || return 0
+    grep -vF "$1" "$DNSMASQ_INCLUDE" 2>/dev/null > "$_t"
+    [ "$(grep -vF "$1" "$DNSMASQ_INCLUDE" | md5sum)" = "$(md5sum 2>/dev/null < "$_t")" ] && mv "$_t" "$DNSMASQ_INCLUDE" && return 0
+    rm -f "$_t"
+    return 1
+}
+
+# Our own conf goes, and the include line with it. Where that one cannot be taken out, it gets an empty file to name.
+awg_conf_remove(){
+    rm -f "$DNSMASQ_AWG_CONF"
+    rm -f "$TUNNEL_DNS_FLAG"
+    dnsmasq_include_del "$DNSMASQ_AWG_CONF" || echo "# AmneziaWG: no rules" 2>/dev/null > "$DNSMASQ_AWG_CONF"
+}
+
+# What a dnsmasq started now would read of ours: the md5 of the conf, or "none", whatever may still lie on a
+# drive that has gone read-only — its include line is not there, or the postconf hook will drop it
+# (block lists without a tunnel). Empty: there is an include line, but no conf.
+dnsmasq_conf_sig(){
+    if ! grep -qxF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null \
+       || { [ ! -d /sys/class/net/awg0 ] && grep -q '^local=/' "$DNSMASQ_AWG_CONF" 2>/dev/null; }; then
+        echo none
+    else
+        md5sum "$DNSMASQ_AWG_CONF" 2>/dev/null | awk '{print $1}'
+    fi
 }
 
 setup_firewall(){
@@ -4601,7 +5730,8 @@ setup_firewall(){
     prune_geoip
     prune_antifilter
     prune_custom_urls
-    build_geosite_domains
+    [ -n "$GS_BUILT" ] || build_geosite_domains
+    GS_BUILT=""
 
     # Staged build: load each policy's NEW content into a "_t" staging set while the live set
     # keeps routing, then ipset_commit_staged swaps it into place atomically. Dynamic (dnsmasq/
@@ -4716,7 +5846,7 @@ setup_firewall(){
                     register_owned_set "$_etmp"
                     if ipset list "$_exset" -t >/dev/null 2>&1; then
                         _gd_carried=1
-                        ipset_replay_dynamic "$_exset" "$_etmp"
+                        grep -qsxF "$_exset" "$EXC_DROP" "$EXC_DROP.run" || ipset_replay_dynamic "$_exset" "$_etmp"
                     else
                         _gd_first=1
                         geodyn_stash_replay "$_exset" "$_etmp"
@@ -4755,8 +5885,41 @@ setup_firewall(){
     geodyn_stash_settle "$_gd_first" "$_gd_carried"
     geo_swap_window_close "$_prs_before" "$_ssig"
 
-    # --- Build dnsmasq config for domain-based routing ---
+    # The work files of this run: the block lists and the parts of the dnsmasq conf.
+    local _cd="$GEO_DIR/.conf.$$" f
+    for f in "$GEO_DIR"/.conf.*; do [ -d "$f" ] && file_older_than "$f" 900 && rm -rf "$f"; done   # left by a killed run
+    rm -rf "$_cd"
+    mkdir -p "$_cd" 2>/dev/null || log_msg "ERROR: $GEO_DIR is not writable (full, or mounted read-only?) — the domain rules stay as they were"
+
+    # --- The block lists (see "Blocking"): the names join the conf below, the rule for the
+    #     addresses follows once the device rules are settled. BLK_STATE already now: whether DNS
+    #     has to be intercepted (intercept_wanted) depends on it. ---
+    local _blk=0 _blk_rc=1 _blk_cap=0 _bn=0 _bl=0 _bz=0 _bb=0 _bk="" _bw="-" _bm="" _bmn=0
+    if blk_in_use; then
+        _blk=1
+        _bm=$(blk_missing); _bmn=$(echo "$_bm" | wc -w | tr -d ' ')
+        # What the user typed goes to /tmp first: on a drive that is full or read-only the addresses stay refused.
+        f=/tmp/.awg_blk_own; rm -rf "$f"; mkdir -p "$f"
+        blk_own_lists "$f"
+        blk_sets "$f" $((total_max / 2)); _blk_rc=$?
+        [ $_blk_rc = 1 ] || _desired_sets="$_desired_sets $BLK_SET $BLK_ALLOW_SET"
+        _blk_cap=$(blk_cap)
+        cp "$f"/* "$_cd/" 2>/dev/null && blk_names "$_cd" "$_blk_cap"
+        rm -rf "$f"
+        if { read -r _bn _bl _bz _bb _bk < "$_cd/stat"; } 2>/dev/null; then
+            [ "$_bn" = 0 ] || _bw=ok
+        else
+            log_msg "ERROR: the names on the block lists could not be processed (out of memory, or $GEO_DIR is full?) — names are not blocked"
+            _bn=0; _bl=0; _bz=0; _bb=0; _bw=error; rm -f "$_cd/block" "$_cd/marks"
+        fi
+        echo "$_bn $_bl $_blk_cap $_bz $_bb $_bmn - $_bw" > "$BLK_STATE"
+    else
+        rm -f "$BLK_STATE"; rm -rf "$GEO_DIR/.blk"
+    fi
+
+    # --- Build dnsmasq config for domain-based routing, in parts (awg_conf_assemble joins them) ---
     local domain_count=0
+    [ -f "$DNSMASQ_AWG_CONF" ] || echo "# AmneziaWG domain routing - auto-generated" > "$DNSMASQ_AWG_CONF"
     local block_ipv6=$(get_setting awg_block_ipv6_dns)
     [ -z "$block_ipv6" ] && block_ipv6="1"
     # Emit the GLOBAL filter-AAAA when the user wants it AND a VPN/geo policy is active. We do
@@ -4767,8 +5930,7 @@ setup_firewall(){
     # tunnelled (so a pure-"direct" LAN keeps its IPv6 DNS).
     local want_aaaa=0
     [ "$block_ipv6" = "1" ] && { [ "$default_policy" != "direct" ] || geo_in_use; } && want_aaaa=1
-    echo "# AmneziaWG domain routing - auto-generated" > "$DNSMASQ_AWG_CONF"
-    [ "$want_aaaa" = 1 ] && echo "filter-AAAA" >> "$DNSMASQ_AWG_CONF"
+    [ "$want_aaaa" = 1 ] && echo "filter-AAAA" > "$_cd/aaaa"
     # Per policy: route ITS selected domains into ITS OWN ipset (INC -> main set, EXC -> exclusion
     # set). The exact files a policy uses are enumerated from its selection (NOT a dir glob), since
     # the pool is shared. Domain->ipset rules only work if the set exists, so re-check `ipset list`
@@ -4781,11 +5943,13 @@ setup_firewall(){
     # the first policy's set and starve every other policy's device of that destination. Instead we
     # collect (domain -> target set) pairs across ALL policies/channels and emit each domain ONCE
     # as `ipset=/dom/setA,setB,...` — a comma-set line fans the resolved IP to EVERY listed set.
-    local dgid dgset f _cat _uk _dfiles _efiles _chan _cset _cfiles
-    local _ds_tmp="$GEO_DIR/.dnsmasq_ds.$$"
+    local dgid dgset _cat _uk _dfiles _efiles _chan _cset _cfiles _polmap="" _exsets=""
+    local _ds_tmp="$_cd/pairs"
     true 2>/dev/null > "$_ds_tmp"   # not `:` — a failed redirect on that special builtin exits the shell
     for dgid in $(geo_ids); do
         dgset=$(geo_ipset "$dgid")
+        _polmap="$_polmap $dgset $dgid inc $(geo_exc_ipset "$dgid") $dgid exc"
+        _exsets="$_exsets $(geo_exc_ipset "$dgid")"
         # INC domain files for this policy (route via its main set).
         _dfiles=""
         for _cat in $(get_setting "$(geo_key "$dgid" v2fly)" | tr ',' ' '); do
@@ -4810,48 +5974,25 @@ setup_firewall(){
             fi
             for f in $_cfiles; do
                 [ -f "$f" ] || continue
-                # Normalize in one awk pass per file (no per-domain shell fork): strip spaces/CR,
-                # drop blanks/comments, strip a leading dot and any trailing ":@attr" v2fly tag,
-                # reject domains with invalid chars. Emit "<domain>\t<set>".
-                awk -v set="$_cset" '
-                    { d=$0; gsub(/[ \r]/,"",d)
-                      if (d=="" || substr(d,1,1)=="#") next
-                      sub(/^\./,"",d); sub(/:@[^ ]*$/,"",d)
-                      if (d=="" || d ~ /[^a-zA-Z0-9._-]/) next
-                      print d "\t" set }' "$f" >> "$_ds_tmp"
+                ds_pairs "$f" "$_cset" >> "$_ds_tmp"
             done
         done
     done
 
     # Aggregate domain -> unique set list across ALL policies/channels, then emit each domain once
-    # as `ipset=/dom/setA,setB` (chunked 20 domains/line, grouped by identical set list so lines
-    # stay compact). This collision-free form is what dnsmasq actually honors for shared domains.
+    # as `ipset=/dom/setA,setB` (ds_group: at most 20 domains/line, grouped by identical set list so
+    # lines stay compact). This collision-free form is what dnsmasq actually honors for shared domains.
     # DETERMINISTIC: the input is sorted (so each domain's set list is built in a stable order) and
     # the emitted lines are sorted, so an unchanged selection produces a byte-identical conf — that
     # lets reload_dnsmasq md5-compare and SKIP a pointless dnsmasq restart (see reload_dnsmasq).
+    if [ -s "$_cd/marks" ] && [ -s "$_ds_tmp" ]; then
+        blk_drop_covered "$_cd/marks" "$_ds_tmp" > "$_ds_tmp.k" && mv "$_ds_tmp.k" "$_ds_tmp"
+    fi
     if [ -s "$_ds_tmp" ]; then
         domain_count=$(cut -f1 "$_ds_tmp" | sort -u | wc -l | tr -d ' ')
-        sort "$_ds_tmp" | awk -F'\t' '
-            { dom=$1; set=$2
-              if (!(dom in S)) { S[dom]=set; next }
-              cur=S[dom]; n=split(cur,a,","); found=0
-              for(i=1;i<=n;i++) if(a[i]==set){found=1;break}
-              if(!found) S[dom]=cur","set }
-            END {
-              for (dom in S) { sig=S[dom]; G[sig]=G[sig] " " dom }
-              for (sig in G) {
-                cnt=0; line="ipset=/"
-                m=split(G[sig], dd, " ")
-                for(i=1;i<=m;i++){
-                  if(dd[i]=="") continue
-                  line=line dd[i] "/"; cnt++
-                  if(cnt>=20){ print line sig; line="ipset=/"; cnt=0 }
-                }
-                if(cnt>0) print line sig
-              }
-            }' | sort >> "$DNSMASQ_AWG_CONF"
+        sort "$_ds_tmp" | ds_group "$_polmap" | sort > "$_cd/ipset"
     fi
-    rm -f "$_ds_tmp"
+    local _lost; _lost=$(exc_lost "$_cd/ipset" "$_exsets")      # needs the conf in force: before it is replaced
 
     # --- "DNS via tunnel" (opt-in, awg_tunnel_dns=1) ---
     # While the VPN is up AND our :53 interception is in play, resolve the WHOLE LAN through
@@ -4878,42 +6019,44 @@ setup_firewall(){
                 echo "no-resolv"
                 for _tip in $_tdns_ips; do echo "server=${_tip}@${IFACE}"; done
                 echo "# AWG_TUNNEL_DNS_END"
-            } >> "$DNSMASQ_AWG_CONF"
-            touch "$TUNNEL_DNS_FLAG"
+            } > "$_cd/tdns"
             _tdns_on=1
             log_msg "Tunnel DNS: LAN resolves via ${_tdns_ips} through ${IFACE} (firmware upstreams off while VPN is up)"
         fi
     fi
 
-    # SAFETY GATE: validate our generated geo conf in ISOLATION before dnsmasq is ever asked to
-    # load it. A single directive dnsmasq rejects would make `service restart_dnsmasq` fail to
+    # SAFETY GATE: a single directive dnsmasq rejects would make `service restart_dnsmasq` fail to
     # bring dnsmasq up at all — taking DNS/DHCP down for the whole LAN until the self-heal notices.
-    # If invalid, log the exact dnsmasq error, keep the offending file as .bad for diagnosis, and
-    # replace the live conf with a minimal valid one (filter-AAAA only) so domain routing is
-    # dropped for this round while the resolver stays healthy. (Static GeoIP/CIDR routing via the
-    # mangle ipsets is unaffected — it doesn't go through dnsmasq.)
-    local _dconf_err
-    if which dnsmasq >/dev/null 2>&1 && [ -s "$DNSMASQ_AWG_CONF" ]; then
-        _dconf_err=$(dnsmasq --test --conf-file="$DNSMASQ_AWG_CONF" 2>&1)
-        if [ $? -ne 0 ]; then
-            log_msg "ERROR: generated geo dnsmasq config rejected by dnsmasq --test — domain routing disabled this round (DNS/DHCP preserved): $(echo "$_dconf_err" | tr '\n' ' ')"
-            cp "$DNSMASQ_AWG_CONF" "${DNSMASQ_AWG_CONF}.bad" 2>/dev/null
-            { echo "# AmneziaWG domain routing - DISABLED (config failed dnsmasq --test; kept as ${DNSMASQ_AWG_CONF}.bad)"
-              [ "$want_aaaa" = 1 ] && echo "filter-AAAA"; } > "$DNSMASQ_AWG_CONF"
-            # The replacement conf has no server=@awg0 lines — the flag MUST fall with them,
-            # or the postconf hook would strip the firmware upstreams and leave dnsmasq with
-            # no upstreams at all (dead LAN DNS).
-            rm -f "$TUNNEL_DNS_FLAG"
-            _tdns_on=0
+    # So every part is tested in ISOLATION before it gets into the conf, and one that fails is left
+    # out for this round. (Static GeoIP/CIDR routing via the mangle ipsets is unaffected — it doesn't
+    # go through dnsmasq.)
+    local _part
+    if awg_conf_assemble "$_cd"; then
+        [ -z "$_lost" ] || printf '%s\n' "$_lost" >> "$EXC_DROP"      # not before the conf is there, see exc_forget
+        for _part in $AWG_CONF_DROPPED; do
+            case "$_part" in
+                aaaa)  want_aaaa=0 ;;
+                ipset) domain_count=0 ;;
+                tdns)  _tdns_on=0 ;;
+                block) _bn=0; _bw=error ;;
+            esac
+        done
+    else
+        [ "$_bn" = 0 ] || { _bn=0; _bw=error; }
+        # The old conf stands. Block lists must not outlive their being switched off: then rather none of our rules.
+        if [ $_blk = 0 ] && grep -q '^local=/' "$DNSMASQ_AWG_CONF" 2>/dev/null; then
+            log_msg "WARNING: $DNSMASQ_AWG_CONF still holds block lists that are switched off — dnsmasq goes without all of our domain rules until an Apply can write a new one"
+            awg_conf_remove; domain_count=0; want_aaaa=0; _tdns_on=0
         fi
     fi
 
-    # Add conf-file include to dnsmasq (idempotent) — also when only filter-AAAA / tunnel-DNS is set
-    if [ $domain_count -gt 0 ] || [ "$want_aaaa" = 1 ] || [ "$_tdns_on" = 1 ]; then
-        if ! grep -qF "conf-file=$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
-            echo "conf-file=$DNSMASQ_AWG_CONF" >> "$DNSMASQ_INCLUDE"
-        fi
+    # Add conf-file include to dnsmasq (idempotent) — also when only filter-AAAA / tunnel-DNS / blocking is set
+    if [ $domain_count -gt 0 ] || [ "$want_aaaa" = 1 ] || [ "$_tdns_on" = 1 ] || [ "$_bn" -gt 0 ]; then
+        dnsmasq_include_add "$DNSMASQ_AWG_CONF" || { _tdns_on=0; [ "$_bn" = 0 ] || { _bn=0; _bw=error; }; }
     fi
+    # The flag follows what the conf really holds: without the server=@awg0 lines the postconf hook
+    # would strip the firmware upstreams and leave dnsmasq with none at all (dead LAN DNS).
+    if [ "$_tdns_on" = 1 ] && grep -q '^# AWG_TUNNEL_DNS_START' "$DNSMASQ_AWG_CONF" 2>/dev/null; then touch "$TUNNEL_DNS_FLAG"; else _tdns_on=0; fi
 
     # Warn (journal) if the user's OWN dnsmasq config carries a match-all ipset line that dumps
     # every domain into a geo set — in Geo mode that silently routes ALL traffic through the VPN.
@@ -4954,7 +6097,20 @@ setup_firewall(){
     if [ "$_chain_dirty" = 1 ]; then
     rm -f "$CHAIN_SIG_FILE"   # stale the moment we start touching the chain
 
-    # --- Create custom chain in mangle table ---
+    # --- Hook the chain into PREROUTING: before its first rule, and at no other place. A restart of the
+    #     firewall or of QoS empties PREROUTING together with our chains (or spares both), so a jump that
+    #     is still there proves that everything written since is there too; firewall-start, the watchdog
+    #     and the next Apply go by it. Up to 1.5.33 the jump came last, and a restart in the middle of a
+    #     start or an Apply left a chain without its first rules, or an empty one, that all of them took
+    #     for intact. (ipt_add_once: a lock-blip on the -C guard must not stack a duplicate jump.) ---
+    iptables -t mangle -N "$AWG_CHAIN" 2>/dev/null
+    ipt_add_once mangle -A PREROUTING -j "$AWG_CHAIN"
+
+    # The chain the Geo rules below jump to when the WebRTC protection is on. Before the flush:
+    # finding out how to match STUN takes a dozen iptables calls.
+    webrtc_chain_build "$default_policy"
+
+    # --- Fill the custom chain in the mangle table ---
     iptables -t mangle -N "$AWG_CHAIN" 2>/dev/null || iptables -t mangle -F "$AWG_CHAIN"
 
     # --- Exclusion rules (evaluated first) ---
@@ -5049,16 +6205,20 @@ setup_firewall(){
             log_msg "Default: direct"
             ;;
     esac
+    case "${AWG_RTC_MODE}:${AWG_RTC_USED}:${AWG_RTC_RETRY}" in
+        :*)        ;;   # switched off, or already reported as not installed
+        *:1)       log_msg "WARNING: WebRTC protection does not cover every Geo device — a rule could not be added (${AWG_RTC_ERR:-no message}); press Apply again" ;;
+        vpn:1:0)   log_msg "WebRTC protection: STUN of Geo devices, and the calls it opens, go through the VPN" ;;
+        block:1:0) log_msg "WebRTC protection: STUN of Geo devices is dropped — calls in the browser do not work or go on over TCP past the VPN" ;;
+        vpn:*)     log_msg "WebRTC protection: no rule installed over IPv4 — no working Geo policy sends only the listed addresses through the VPN (one that sends everything else there needs none: only a STUN server on its lists is asked directly)" ;;
+        *)         log_msg "WebRTC protection: no rule installed over IPv4 — no working Geo policy" ;;
+    esac
 
     # Chain now matches the fingerprint computed above — record it so the next unchanged
-    # Apply skips this whole block (and its marking gap) entirely.
-    printf '%s' "$_chain_sig" > "$CHAIN_SIG_FILE"
+    # Apply skips this whole block (and its marking gap) entirely. (Not when a WebRTC rule did
+    # not get in for a passing reason: the next Apply is the retry.)
+    [ "$AWG_RTC_RETRY" = 1 ] || printf '%s' "$_chain_sig" > "$CHAIN_SIG_FILE"
     fi   # end of the _chain_dirty rebuild block (hot apply)
-
-    # --- Hook chain into PREROUTING (ipt_add_once: a lock-blip on the -C guard must not
-    #     stack a duplicate jump — packets would traverse AWG twice and cleanup's single
-    #     -D used to leave the extra copy behind) ---
-    ipt_add_once mangle -A PREROUTING -j "$AWG_CHAIN"
 
     # --- Single fwmark rule for all marked traffic ---
     ip_rule_replace fwmark "$FWMARK" lookup $RT_TABLE prio 98
@@ -5084,7 +6244,7 @@ setup_firewall(){
     # reload_dnsmasq restarts dnsmasq, would DNAT all LAN DNS to a resolver that's bouncing →
     # every device loses DNS until the restart/retry loop settles (the "can't connect" hang).
     local _want_intercept=0 _fwdns=""
-    if [ "$default_policy" != "direct" ] || [ "$has_geo" = true ]; then
+    if [ "$default_policy" != "direct" ] || [ "$has_geo" = true ] || [ "$_bn" -gt 0 ]; then
         if [ "$(get_setting awg_no_dns_intercept)" = "1" ]; then
             log_msg "DNS interception OFF (awg_no_dns_intercept=1) — coexistence mode"
         elif zapret_active; then
@@ -5103,6 +6263,9 @@ setup_firewall(){
             _want_intercept=1
         fi
     fi
+    # Nobody wants it any more (the last block list cleared, compatibility mode switched on): an Apply
+    # tears nothing down in advance, so it has to go here.
+    if [ "$_want_intercept" = 0 ] && dns_intercept_active && ! intercept_wanted; then cleanup_dns_interception; fi
 
     # Coexistence guard: a co-resident proxy/DPI tool + an "all -> VPN" policy is a config
     # footgun. NOTE the proxy's OWN egress is locally generated (OUTPUT/POSTROUTING) and is
@@ -5129,11 +6292,30 @@ setup_firewall(){
         enabled*) log_msg "NOTE: firmware VPN client profile enabled but not connected (${_fwvpn#*|}) — if it ever connects, its routing will outrank AmneziaWG's; disable the unused profile in the router's VPN UI" ;;
     esac
 
+    # --- Blocked addresses: the rule in FORWARD, ahead of every accept. Before the Xray chain, which
+    #     needs to know whether it is there, and before the reload below: its job puts rules of its own into
+    #     the filter table, and a restore that takes no lock would lose them or fail. ---
+    blk_fw_sync "$_blk_rc"
+    if [ $_blk = 1 ]; then
+        echo "$_bn $_bl $_blk_cap $_bz $_bb $_bmn $BLK_IP $_bw" > "$BLK_STATE"
+        [ "$BLK_IP" = ok ] && _blk_rc=$(ipset list "$BLK_SET" -t 2>/dev/null | awk '/Number of entries/{print $NF}') || _blk_rc=0
+        log_msg "Blocking, for every device: $_bn name(s), $_blk_rc address range(s)$([ "$_bl" = 0 ] || echo "; not all of them fit, this router takes $_blk_cap name(s) from the lists")$([ "$_bz$_bb" = 00 ] || echo "; not usable: $_bz whole zone(s), $_bb malformed name(s)")${_bm:+; nothing on the drive (being downloaded, the download failed, or no such list): $_bm}"
+        [ -z "$_bk" ] || log_msg "WARNING: not blocked, because the router itself has to reach it: $_bk (a VPN server, a host of the connection check)"
+    fi
+
     # --- Reload dnsmasq if geo active (deferred + retried; see reload_dnsmasq) ---
     # When a reload runs, it installs the :53 DNAT itself AFTER dnsmasq is back up, so the DNAT
     # never points at a restarting resolver. When no reload is needed, dnsmasq is already
-    # serving the current config, so install the DNAT inline.
-    if [ $domain_count -gt 0 ] || [ "$has_geo" = true ] || [ "$want_aaaa" = 1 ] || [ "$_tdns_on" = 1 ]; then
+    # serving the current config, so install the DNAT inline. (A conf that has just lost its last
+    # rule needs one too: until the restart dnsmasq goes on with the old ones, and a name taken off
+    # the block lists stays blocked. DNSRELOAD_SIG knows what it has loaded — unless the job of an earlier
+    # Apply is still at it: that one may be loading the conf of its own time this very moment.)
+    local _stale=0
+    case "$(cat "$DNSRELOAD_SIG" 2>/dev/null)" in
+        ''|*"|$(dnsmasq_conf_sig)") [ -d /tmp/.awg_dnsreload ] && _stale=1 ;;
+        *) _stale=1 ;;
+    esac
+    if [ $domain_count -gt 0 ] || [ "$has_geo" = true ] || [ "$want_aaaa" = 1 ] || [ "$_tdns_on" = 1 ] || [ "$_bn" -gt 0 ] || [ $_stale = 1 ]; then
         reload_dnsmasq "$_want_intercept"
     elif [ "$_want_intercept" = 1 ]; then
         setup_dns_interception
@@ -5144,6 +6326,9 @@ setup_firewall(){
     #     tears itself down. Placed BEFORE flush_conntrack so the flush re-paths those devices'
     #     live xray-captured sessions onto the new chain in one shot. ---
     setup_xray_priority
+    # The option was switched off (or its chain could not be built): nothing jumps to it any more
+    # now that both chains above are rebuilt.
+    if [ "$_chain_dirty" = 1 ] && [ -z "$AWG_RTC_MODE" ]; then webrtc_chain_drop; fi
 
     # --- Flush conntrack of already-marked flows so they re-establish through the tunnel.
     #     NOTE: this re-routes only flows that ALREADY carry our fwmark; a device just
@@ -5213,11 +6398,12 @@ setup_firewall(){
     setup_ipv6_block
 
     # Report the SAME metrics the UI's "Active (all policies)" row shows, via the shared helpers,
-    # so log and UI can't diverge: IPs = live entries summed across every policy set; domains =
+    # so log and UI can't diverge (blocking has its own line above): IPs = live entries summed across every policy set; domains =
     # domain->set memberships (a domain shared by N policies counts N times — matches the UI's
     # per-tab sum). NOTE the IP count here is a build-time snapshot (sets were just rebuilt, so it's
     # ~static); the UI's IP count then grows as dnsmasq resolves domain rules and adds entries.
     log_msg "Firewall configured: $(geo_ipset_total) IPs, $(geo_domain_total) domains"
+    rm -rf "$_cd"
 }
 
 # Server-role peers that carry an explicit routing policy, emitted as clients.list lines
@@ -5268,8 +6454,12 @@ save_clients(){
     server_peer_policy_entries >> "$CLIENTS_FILE" 2>/dev/null
 }
 
-# Check if geo databases exist locally (GeoIP CIDRs or antifilter lists)
+# Has anything been downloaded: GeoIP or antifilter CIDRs, the GeoSite DB, a list by URL? (Until
+# 1.5.32 only the CIDRs counted: a home with GeoSite categories alone was told for good that its
+# lists are not loaded yet.)
 geo_available(){
+    [ -s "$GEO_DIR/v2fly_all.yml" ] && return 0
+    [ -n "$(ls "$GEO_DIR/domains/"userurl_*.txt "$GEO_DIR/domains/"antifilter_*.lst 2>/dev/null)" ] && return 0
     { [ -d "$GEO_DIR/geoip" ] && [ -n "$(ls "$GEO_DIR/geoip/"*.cidr 2>/dev/null)" ]; } && return 0
     { [ -d "$GEO_DIR/antifilter" ] && [ -n "$(ls "$GEO_DIR/antifilter/"*.cidr 2>/dev/null)" ]; } && return 0
     return 1
@@ -5320,7 +6510,7 @@ ensure_geo(){
     prune_antifilter
     prune_custom_urls
     prune_orphan_policies
-    geo_in_use || return 0
+    geo_in_use || blk_in_use || return 0
     log_url_backoff
     # Collect ONLY what's missing across the union — adding one GeoIP service to one tab
     # shouldn't re-fetch the others or the big shared v2fly DB.
@@ -5358,10 +6548,11 @@ ensure_geo(){
         # setup_firewall is required here (not the cheap do_firewall_restart fast-path) so
         # the freshly downloaded lists actually get loaded into the ipset. release_lock is
         # owner-aware, so it only frees the lock this subshell took.
-        if is_running && acquire_lock; then
-            setup_firewall
+        if is_running && { blk_warm; acquire_lock; }; then
+            is_running && setup_firewall
             release_lock
         fi
+        trap - EXIT INT TERM; rm -rf "$GEOLOCK"     # before the status: it says whether a download is running
         update_status
     ) </dev/null >/dev/null 2>&1 &
     echo $! > "$GEOLOCK/pid" 2>/dev/null   # real bg-subshell PID, written by the parent
@@ -6124,7 +7315,7 @@ diag_marks(){
     if [ -n "$_dump" ]; then printf '%s\n' "$_dump" | head -n 240 | sed 's/^/  /'; fi
     if [ "$_n" -gt 240 ]; then echo "  ... ($((_n - 240)) more line(s) not shown)"; fi
     if ! _cnt=$(mangle_chain_counters "$AWG_CHAIN"); then
-        echo "marked packets       : (chain $AWG_CHAIN not listable — tunnel stopped?)"
+        echo "marked packets       : (chain $AWG_CHAIN not listable: the tunnel is stopped, or the chain is gone)"
         return 0
     fi
     # Counters restart whenever the chain is rebuilt (a policy change), so read them as
@@ -6144,6 +7335,47 @@ diag_marks(){
             for (i = 1; i <= n && i <= 60; i++) print line[i]
             if (n > 60) printf "  ... (%d more rule(s) with hits not shown)\n", n - 60
         }'
+}
+
+# WebRTC leak protection: the setting, what the last chain build really installed (RTC_STATE) and
+# whether its rules see traffic. The rules themselves are part of the diag_marks dump.
+diag_webrtc(){
+    local _s _c _n
+    _s=$(cat "$RTC_STATE" 2>/dev/null)
+    echo "webrtc protection    : setting=$(webrtc_mode), installed=${_s:-nothing}"
+    [ -n "$_s" ] || return 0
+    if _c=$(mangle_chain_counters "$RTC_CHAIN"); then
+        printf '%s\n' "$_c" | awk '
+            $3 == "MARK" && /ctrepldst/ { print "  packets of flows kept in the tunnel: " $1; next }
+            $3 == "MARK" || $3 == "DROP" { w = ($3 == "MARK") ? "sent into the tunnel" : "dropped"
+                print "  " (($4 == "tcp") ? "TURN over TCP" : "STUN flows   ") " " w ": " $1 }'
+        echo "  jumps from the Geo rules: $(mangle_dump | grep -c -- "-j $RTC_CHAIN\$")"
+    else
+        echo "  (chain $RTC_CHAIN is absent)"
+    fi
+    # Both ways of matching print the cookie: u32 as 0x2112a442, string as |2112a442|.
+    _n=$(ip6tables -L "$RTC_CHAIN" -v -n -x 2>/dev/null | awk '/2112a442/ { print $1 " packet(s)"; exit }')
+    echo "  STUN refused over IPv6: ${_n:-no rule (IPv6 is off on the router, no device uses the VPN, the protection is not installed over IPv4, or the rule could not be added — see the journal)}"
+}
+
+# The block lists: what is chosen, what of it is in force, whether anything runs into it.
+diag_blocking(){
+    local _n _l _c _z _b _m _i _w _s
+    if [ "$(get_setting awg_blk_off)" = 1 ]; then echo "blocking             : paused by the user"; return 0; fi
+    if ! blk_in_use; then echo "blocking             : off (nothing on the block lists)"; return 0; fi
+    echo "blocking             : GeoSite [$(get_setting awg_blk_v2fly)] GeoIP [$(get_setting awg_blk_v2fly_ip)], $(policy_urls blk | grep -c .) list(s) by URL, own entries: $(get_setting awg_blk_domains | tr ',' '\n' | grep -c .) name(s) + $(get_setting awg_blk_ips | tr ',' '\n' | grep -c .) address(es), never block: $(get_setting awg_blk_allow | tr ',' '\n' | grep -c .)"
+    _s=$(blk_missing); [ -z "$_s" ] || echo "  nothing on the drive for: $_s (being downloaded, the download failed, or no such list)"
+    _n=""; { read -r _n _l _c _z _b _m _i _w < "$BLK_STATE"; } 2>/dev/null
+    if [ -z "$_n" ]; then echo "  not in force (it works only while the tunnel runs)"; return 0; fi
+    echo "  names     : $_n in force, $_l list line(s) beyond the limit (this router takes $_c), not usable: $_z whole zone(s), $_b malformed; state: $_w"
+    for _s in "$BLK_SET" "$BLK_ALLOW_SET"; do
+        echo "  $_s : $(ipset list "$_s" -t 2>/dev/null | grep -E 'Number of entries|Size in memory' | tr '\n' ';' | tr -s ' ' | grep . || echo '(missing)')"
+    done
+    blk_hook_state; case $? in 0) _s="in place" ;; 1) _s="ABSENT" ;; 3) _s="below an ACCEPT rule" ;; *) _s="not readable" ;; esac
+    [ "$_i" = - ] && [ ! -f "$BLK_ON" ] && _s="not needed (no address to block)"
+    echo "  rule in FORWARD: $_s; state: $_i"
+    iptables -L "$BLK_CHAIN" -v -n -x 2>/dev/null | awk '$3 == "RETURN" { print "  let through by \"never block\" or as a private address: " $1 " packet(s)" } $3 == "REJECT" { n += $1 } END { if (NR) printf "  refused: %.0f packet(s)\n", n }'
+    ls "$DNSMASQ_AWG_CONF".bad.* 2>/dev/null | sed 's/^/  left out of the dnsmasq conf (rejected by dnsmasq): /'
 }
 
 # Read-only facts about the path full-size packets take.
@@ -6175,7 +7407,9 @@ EOF
     # -C, not a listing: a filter table holding firmware-proprietary targets cuts a listing
     # short on Entware iptables and would read as "0 rules".
     echo "filter accepts ($IFACE): FORWARD in $(_diag_rule_state FORWARD -i "$IFACE" -j ACCEPT), FORWARD out $(_diag_rule_state FORWARD -o "$IFACE" -j ACCEPT), INPUT $(_diag_rule_state INPUT -i "$IFACE" -j ACCEPT)"
-    echo "IPv6                 : ipv6_service=$(nvram get ipv6_service 2>/dev/null); AAAA filtered by the router DNS: $(grep -q '^filter-AAAA' "$DNSMASQ_AWG_CONF" 2>/dev/null && echo yes || echo NO) (the tunnel routes IPv4 only — with IPv6 on, a client that gets AAAA answers from its own DoH/DoT reaches such sites directly, past the tunnel)"
+    _f=$(nvram get ipv61_service 2>/dev/null)      # "disabled" on every ordinary router: see setup_ipv6_block
+    [ "$_f" != disabled ] || _f=""
+    echo "IPv6                 : ipv6_service=$(nvram get ipv6_service 2>/dev/null)${_f:+, second WAN: ipv61_service=$_f}; AAAA filtered by the router DNS: $(grep -q '^filter-AAAA' "$DNSMASQ_AWG_CONF" 2>/dev/null && echo yes || echo NO) (the tunnel routes IPv4 only — with IPv6 on, a client that gets AAAA answers from its own DoH/DoT reaches such sites directly, past the tunnel)"
     # Forwarded packets that were too big for the egress link with DF set are counted as
     # FragFails (ip_forward): each one cost its sender a PMTUD round trip — or the whole
     # connection, if the ICMP never arrived. Before 1.5.30 every large upload into the
@@ -6321,7 +7555,7 @@ diag_tunnel_probes(){
         rm -f "$_pd"/*.rc "$_pd"/*.pid 2>/dev/null; _pjobs=0; _n=0
         for _dom in youtube.com:www.youtube.com googlevideo.com:redirector.googlevideo.com instagram.com:www.instagram.com whatsapp.net:g.whatsapp.net whatsapp.com:www.whatsapp.com discord.com:discord.com netflix.com:www.netflix.com facebook.com:www.facebook.com x.com:x.com telegram.org:web.telegram.org rutracker.org:rutracker.org linkedin.com:www.linkedin.com spotify.com:open.spotify.com chatgpt.com:chatgpt.com; do
             _q=${_dom#*:}; _dom=${_dom%%:*}
-            _ln=$(grep -m 1 -F "/$_dom/" "$DNSMASQ_AWG_CONF" 2>/dev/null) || continue
+            _ln=$(grep -F "/$_dom/" "$DNSMASQ_AWG_CONF" 2>/dev/null | grep -m 1 '^ipset=') || continue
             _n=$((_n + 1))
             printf '%s\n%s\n%s\n' "$_q" "$_dom" "${_ln##*/}" > "$_pd/dns$_n.q"
             _probe_job "dns$_n" resolve_domain_v4 "$_q"
@@ -6706,6 +7940,7 @@ do_diag(){
     echo "ip rule:"; ip rule show 2>/dev/null | sed 's/^/  /'
     echo "ip route table $RT_TABLE:"; ip route show table "$RT_TABLE" 2>/dev/null | sed 's/^/  /'
     diag_marks
+    diag_webrtc
     # Copy counters scoped to OUR rules. The old bare `grep -c TCPMSS` also counted FOREIGN
     # clamps (field RT-BE92U: xrayui_custom's PPTP MSS rule kept the counter at 1 with both
     # tunnels down), and the server role's rules matched the client substrings — its
@@ -6737,6 +7972,7 @@ do_diag(){
     if [ -s "$GEODYN_STASH" ]; then
         echo "  parked DNS-learned entries: $(wc -l < "$GEODYN_STASH" 2>/dev/null | tr -d ' ') (age $(file_age_s "$GEODYN_STASH" 2>/dev/null || echo '?') s; taken back by a start within ${GEODYN_STASH_TTL} s)"
     fi
+    diag_blocking
     diag_net_path
     diag_tunnel_probes
     echo "--- dnsmasq ---"
@@ -7402,6 +8638,12 @@ do_boot_start(){
         log_msg "Autostart is off (awg_autostart=0) — tunnel left stopped after boot. Start it from the web UI or: $ADDON_DIR/amneziawg.sh start"
         echo "AmneziaWG: autostart is disabled in the web UI settings — tunnel not started."
         echo "  Manual start: $ADDON_DIR/amneziawg.sh start (or the web UI button)"
+        # A stop takes our rules out of dnsmasq, a power cut does not: with the tunnel left down
+        # nothing of ours may stay in force, least of all the names on the block lists.
+        if grep -qF "$DNSMASQ_AWG_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
+            awg_conf_remove
+            reload_dnsmasq
+        fi
         update_status
         return 0
     fi
@@ -7686,6 +8928,9 @@ do_start(){
         floor) log_msg "  WARNING: memory envelope at its floor (GOMEMLIMIT=${_msf%%|*}MiB, pool cap $(echo "$_msf" | cut -d'|' -f2), strict vm.overcommit, NO swap) — sustained load (video through the tunnel) can OOM-abort the daemon and the watchdog will restart it. Fix: a swap file on the USB (amtm) — it raises CommitLimit 1:1, which is what sets this ceiling." ;;
         tight) log_msg "  WARNING: memory envelope at its floor (GOMEMLIMIT=${_msf%%|*}MiB, pool cap $(echo "$_msf" | cut -d'|' -f2), strict vm.overcommit) even with ${_msf##*|}MiB swap — enlarge the swap file or stop other user-space memory consumers if the tunnel drops under load." ;;
     esac
+    # Left by a run nobody stopped (a power cut). As soon as awg0 exists the postconf hook lets its block
+    # lists in, and should this start fail, nobody would take them out again. setup_firewall writes a new one.
+    awg_conf_remove
     launch_daemon
     if ! wait_for_iface "$IFACE" 10; then
         # Name the failure mode from the captured exit status: a SILENT death (banner only, no
@@ -8117,6 +9362,8 @@ do_stop(){
     ip link set "$IFACE" down 2>/dev/null
     ip link del "$IFACE" 2>/dev/null
     rm -f /var/run/amneziawg/"$IFACE".sock
+    # A reload job of the start before may have put the DNS interception up after cleanup_firewall took it down.
+    [ -f /tmp/.awg_dns_ip ] && cleanup_dns_interception
     # No daemon -> no "running config" (conf md5 + which profile) to compare against, and no
     # probe verdict about a tunnel that is gone.
     rm -f "$RUNNING_CONF_SIG" "$RUNNING_PF" "$PROBE_STATE"
@@ -8655,6 +9902,22 @@ EOF
         _gssep=","
     done
 
+    # The block lists as in force (BLK_STATE; nothing there = nothing is blocked): names, address
+    # ranges, names left out by this router's limit and that limit, chosen lists with nothing on the
+    # drive (load: a download is running), and what could not be put in force.
+    local blk_json="" _bn="" _bl _bc _bz _bb _bm _bi _bw _be="" _bg=""
+    { read -r _bn _bl _bc _bz _bb _bm _bi _bw < "$BLK_STATE"; } 2>/dev/null
+    case "$_bn$_bl$_bc$_bm" in ''|*[!0-9]*) _bn=0 ;; *)
+        [ -f "$DNSMASQ_AWG_CONF" ] || { [ "$_bn" = 0 ] || _bw=error; _bn=0; }
+        [ "$_bw" = error ] && _be="dom"
+        [ "$_bi" = error ] && _be="${_be}ip"
+        _bi=0
+        [ -f "$BLK_ON" ] && _bi=$(ipset list "$BLK_SET" -t 2>/dev/null | awk '/Number of entries/{print $NF}')
+        { read -r _bg < "$GEOLOCK/pid"; } 2>/dev/null
+        if [ -n "$_bg" ] && kill -0 "$_bg" 2>/dev/null; then _bg=true; else _bg=false; fi
+        blk_json="\"dom\":${_bn},\"ip\":${_bi:-0},\"left\":${_bl},\"cap\":${_bc},\"miss\":${_bm:-0},\"load\":${_bg},\"err\":\"${_be}\"" ;;
+    esac
+
     local geo_downloaded=false
     geo_available && geo_downloaded=true
     local geo_busy=false
@@ -8704,10 +9967,12 @@ EOF
     #   "fwdns:<who>" — a firmware DNS owner (AGH/DNSFilter/Director) redirects clients past
     #                   dnsmasq. DoT is deliberately NOT warned (dnsmasq stays the resolver),
     #                   and neither is the transient mid-start window (empty fwdns name).
-    # Gated on running — with the tunnel down nothing routes anyway.
+    # Gated on running — with the tunnel down nothing routes anyway. Names on the block lists need the
+    # router's DNS in just the same way, whatever the policies are.
     local dnsgeo_warn=""
-    if [ "$running" = "true" ] && [ "$geo_domains" -gt 0 ] 2>/dev/null && ! dns_intercept_active; then
+    if [ "$running" = "true" ] && [ $((geo_domains + _bn)) -gt 0 ] 2>/dev/null && ! dns_intercept_active; then
         local _georouted=0 _fwdnsn
+        [ "$_bn" -gt 0 ] && _georouted=1
         case "$default_policy" in *geo*) _georouted=1 ;; esac
         case "$(get_setting awg_clients)" in *vpn_geo*) _georouted=1 ;; esac
         if [ "$_georouted" = 1 ]; then
@@ -8730,11 +9995,19 @@ EOF
     # looks like while the page says "connected" (field 2026-11, RT-AC86U: "connected, nothing
     # opens"). The page renders a yellow banner with the hosts; "probe"/"tcp" show nothing.
     # The hosts are read only in that state — this function also runs from the minute cron.
-    local probe_state="" probe_hosts=""
+    local probe_state="" probe_hosts="" webrtc="" _rtcm="" _rtck="" _rtcx
     if [ "$running" = "true" ]; then
         { read -r probe_state < "$PROBE_STATE"; } 2>/dev/null
         case "$probe_state" in probe|tcp|handshake) ;; *) probe_state="" ;; esac
         [ "$probe_state" = handshake ] && probe_hosts=$(watchdog_hosts)
+        # WebRTC protection as really installed: vpn | block | partial (a part of the rules is
+        # missing, webrtc_gap), or why a switched-on option is not there: nomatch (iptables cannot
+        # recognise STUN) | error (see the journal).
+        { read -r _rtcm _rtck _rtcx < "$RTC_STATE"; } 2>/dev/null
+        case "$_rtck" in
+            u32|string) webrtc="$_rtcm"; case "$_rtcx" in *' no-'*) webrtc=partial ;; esac ;;
+            nomatch|error) webrtc="$_rtck" ;;
+        esac
     fi
     # A FOREIGN match-all dnsmasq directive (hand-written in the user's own custom config) that
     # dumps EVERY domain into one of our geo sets — dnsmasq treats the empty //-segment left by a
@@ -8836,7 +10109,7 @@ EOF
     # stray tag opener hides in.
     rm -f "${STATUS_FILE}.tmp" "${STATUS_FILE}".[0-9]* 2>/dev/null
     sed 's/</\\u003c/g' > "${STATUS_FILE}.$$" << STATUSEOF
-{"running":${running},"starting":${starting},"stopping":${stopping},"version":"${AWG_VERSION}","lang":"${pref_lang}","public_key":"${pub_key}","listen_port":"${listen_port}","interface_addr":"${iface_addr}","peers":${peers_json},"no_handshake":${no_handshake},"conf_pending":${conf_pending},"awg3":${awg3_cap},"awg31":${awg31_cap},"conn_start":${conn_start},"conn_uptime":${conn_uptime},"conn_history":${conn_hist},"profile":{"active":${pf_active},"user":${pf_user},"auto":${pf_auto},"name":"${pf_name}","failover":${pf_failover},"list":[${pf_list}]},"switch_req":${switch_req},"default_policy":"${default_policy}","dpi_tool":"${dpi_tool}","killswitch":${killswitch},"agh":${agh},"coexist_warn":${coexist_warn},"xray_capture":${xray_capture},"xray_ctl":${xray_ctl},"fwvpn_state":"${fwvpn_state}","fwvpn_detail":"${fwvpn_detail}","ctf_block":${ctf_block},"mem_squeeze":"${mem_squeeze}","mem_detail":"${mem_detail}","kernel_unsup":${kernel_unsup},"dnsgeo_warn":"${dnsgeo_warn}","probe_state":"${probe_state}","probe_hosts":"${probe_hosts}","geo_matchall_warn":"${geo_matchall_warn}","clients":"${clients_data}","active_rules":${active_rules},"ipset_count":${ipset_count},"geo_domains":${geo_domains},"geo_stats":{${geo_stats}},"geo_downloaded":${geo_downloaded},"geo_busy":${geo_busy},"analyze_active":${analyze_active},"log":"${log_text}"}
+{"running":${running},"starting":${starting},"stopping":${stopping},"version":"${AWG_VERSION}","lang":"${pref_lang}","public_key":"${pub_key}","listen_port":"${listen_port}","interface_addr":"${iface_addr}","peers":${peers_json},"no_handshake":${no_handshake},"conf_pending":${conf_pending},"awg3":${awg3_cap},"awg31":${awg31_cap},"conn_start":${conn_start},"conn_uptime":${conn_uptime},"conn_history":${conn_hist},"profile":{"active":${pf_active},"user":${pf_user},"auto":${pf_auto},"name":"${pf_name}","failover":${pf_failover},"list":[${pf_list}]},"switch_req":${switch_req},"default_policy":"${default_policy}","dpi_tool":"${dpi_tool}","killswitch":${killswitch},"agh":${agh},"coexist_warn":${coexist_warn},"xray_capture":${xray_capture},"xray_ctl":${xray_ctl},"fwvpn_state":"${fwvpn_state}","fwvpn_detail":"${fwvpn_detail}","ctf_block":${ctf_block},"mem_squeeze":"${mem_squeeze}","mem_detail":"${mem_detail}","kernel_unsup":${kernel_unsup},"dnsgeo_warn":"${dnsgeo_warn}","probe_state":"${probe_state}","probe_hosts":"${probe_hosts}","webrtc":"${webrtc}","geo_matchall_warn":"${geo_matchall_warn}","clients":"${clients_data}","active_rules":${active_rules},"ipset_count":${ipset_count},"geo_domains":${geo_domains},"geo_stats":{${geo_stats}},"blk":{${blk_json}},"geo_downloaded":${geo_downloaded},"geo_busy":${geo_busy},"analyze_active":${analyze_active},"log":"${log_text}"}
 STATUSEOF
     mv "${STATUS_FILE}.$$" "$STATUS_FILE" 2>/dev/null
 }
@@ -8865,7 +10138,9 @@ analyze_device_policy(){
 # default policy (analyze_device_policy returns that). EXC wins over INC (evaluated first).
 #   include (mode=vpn):   EXC -> direct; INC -> geo;    else direct
 #   exclude (mode=direct): EXC -> vpn;    INC -> direct; else vpn
+# Before any policy: block, an address the block lists refuse to every device.
 analyze_verdict(){
+    if blk_refuses "$2"; then echo "block"; return; fi
     case "$1" in
         vpn_all) echo "vpn" ;;
         vpn_geo|vpn_geo_*)
@@ -8890,9 +10165,7 @@ analyze_verdict(){
 analyze_dns_log_on(){
     : > "$ANALYZE_DNS_LOG" 2>/dev/null
     printf 'log-queries=extra\nlog-facility=%s\n' "$ANALYZE_DNS_LOG" > "$ANALYZE_DNS_CONF"
-    if ! grep -qF "conf-file=$ANALYZE_DNS_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
-        echo "conf-file=$ANALYZE_DNS_CONF" >> "$DNSMASQ_INCLUDE"
-    fi
+    dnsmasq_include_add "$ANALYZE_DNS_CONF"
     # The md5 skip covers only the geo conf: without this the restart that loads query logging
     # was skipped whenever the geo rules were unchanged (same for turning it off below, where a
     # skipped restart kept dnsmasq logging into the deleted file).
@@ -8904,23 +10177,27 @@ analyze_dns_log_on(){
 # was actually registered, so a stop with nothing running is cheap (no needless restart).
 analyze_dns_log_off(){
     rm -f "$ANALYZE_DNS_CONF"
-    if [ -f "$DNSMASQ_INCLUDE" ] && grep -qF "$ANALYZE_DNS_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
-        grep -vF "$ANALYZE_DNS_CONF" "$DNSMASQ_INCLUDE" > "${DNSMASQ_INCLUDE}.awgan.tmp" 2>/dev/null \
-            && mv "${DNSMASQ_INCLUDE}.awgan.tmp" "$DNSMASQ_INCLUDE"
+    if grep -qF "$ANALYZE_DNS_CONF" "$DNSMASQ_INCLUDE" 2>/dev/null; then
+        dnsmasq_include_del "$ANALYZE_DNS_CONF" || true 2>/dev/null > "$ANALYZE_DNS_CONF"
         rm -f "$DNSRELOAD_SIG"
         reload_dnsmasq
     fi
     rm -f "$ANALYZE_DNS_LOG"
 }
 
-# (Re)build the IP->name map from the dnsmasq query log. Indexes from the end of each line so it
-# works with or without the log-queries=extra prefix; "<name> is <ipv4>" reply/cached lines only
-# (CNAME replies end in a name, not an IPv4, and are skipped). Name sanitized to a JSON-safe set.
+# (Re)build the IP->name map from the dnsmasq query log ("<name> is <ipv4>" reply/cached lines; CNAME
+# replies end in a name, not an IPv4, and are skipped). The name is the one that was ASKED for, found by
+# the query's id: the line with the address carries the last name of the CNAME chain (www.example.com ->
+# e1234.dscb.akamaiedge.net), which means nothing to the reader and, put on a list from here, matches
+# no question any device ever asks. Without the log-queries=extra prefix: the name in the line. Name
+# sanitized to a JSON-safe set.
 analyze_build_map(){
     if [ ! -f "$ANALYZE_DNS_LOG" ]; then : > "$ANALYZE_MAP" 2>/dev/null; return; fi
     awk '
+        { id = ""; for (i = 1; i <= NF; i++) if ($i ~ /^dnsmasq\[/) { id = $(i + 1); break } }
+        / query\[/ { for (i = 1; i <= NF; i++) if ($i ~ /^query\[/) { q[id] = $(i + 1); break }; next }
         / is [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {
-            ip=$NF; name=$(NF-2);
+            ip=$NF; name=(id in q) ? q[id] : $(NF-2);
             gsub(/[^A-Za-z0-9._-]/,"",name);
             if(name!="") map[ip]=name;
         }
@@ -8943,12 +10220,14 @@ ANEOF
     mv "${ANALYZE_FILE}.$$" "$ANALYZE_FILE" 2>/dev/null
 }
 
-# Emit "proto dst dport" for each of the device's flows, read from the kernel conntrack table in
+# Emit "proto dst dport nat" for each of the device's flows, read from the kernel conntrack table in
 # /proc — the `conntrack` CLI is NOT installed on stock Asuswrt-Merlin, so we parse the proc file
 # directly (nf_conntrack, with the older ip_conntrack as a fallback). proto is the L4 name token
 # (tcp/udp/…), and dst/dport are the ORIGINAL tuple (the FIRST dst=/dport= on the line = the real
-# destination before NAT). The line carries two src= (orig + reply); grepping the device's src
-# with a trailing space matches the original tuple and won't prefix-match a longer IP.
+# destination before NAT; "-" for a protocol without ports). nat is the reply tuple's destination
+# (the SECOND dst=): the address the flow left the router with. The line carries two src= (orig +
+# reply); grepping the device's src with a trailing space matches the original tuple and won't
+# prefix-match a longer IP.
 analyze_flows(){
     local ip="$1" src=""
     [ -r /proc/net/nf_conntrack ] && src=/proc/net/nf_conntrack
@@ -8956,24 +10235,26 @@ analyze_flows(){
     [ -z "$src" ] && return 0
     grep "src=$ip " "$src" 2>/dev/null | awk '
         {
-            proto=""; d=""; dp="";
+            proto=""; d=""; dp=""; nat="";
             for(i=1;i<=NF;i++){
                 if(proto==""&&($i=="tcp"||$i=="udp"||$i=="icmp"||$i=="icmpv6"||$i=="udplite"||$i=="sctp"||$i=="dccp")) proto=$i;
-                if(d==""&&$i ~ /^dst=/)    d=substr($i,5);
+                if($i ~ /^dst=/){ if(d=="") d=substr($i,5); else if(nat=="") nat=substr($i,5) }
                 if(dp==""&&$i ~ /^dport=/)  dp=substr($i,7);
             }
             if(proto=="") proto="ip";
-            if(d!="") print proto" "d" "dp;
+            if(d!="") print proto" "d" "(dp==""?"-":dp)" "nat;
         }'
 }
 
-# Emit "domain<TAB>ip1,ip2,…" for each domain the DEVICE asked to resolve (the request intent,
+# Emit "domain<TAB>ip1,ip2,…<TAB>nx|-" for each domain the DEVICE asked to resolve (the request intent,
 # captured before/at resolution from the dnsmasq query log). Domains are taken from query[*]
 # lines whose "from" is the device (any record type, so AAAA/HTTPS-only domains still show), and
 # the resolved IPv4s are correlated by the dnsmasq query id (so a CNAME chain's final A records
-# attach to the original domain). The IP list is empty until the name resolves. log-queries=extra
-# prints "<ts> dnsmasq[pid]: <id> <client>/<port> query[T] <domain> from <client>" and
-# "… <id> … reply|cached <name> is <ipv4>".
+# attach to the original domain). The IP list is "-" until the name resolves (never empty: `read` takes
+# two tabs in a row for one). "nx" = dnsmasq's own config denied the name — our block lists, or
+# somebody else's rule. log-queries=extra prints
+# "<ts> dnsmasq[pid]: <id> <client>/<port> query[T] <domain> from <client>",
+# "… <id> … reply|cached <name> is <ipv4>" and "… <id> … config <name> is NXDOMAIN".
 analyze_dns_queries(){
     local ip="$1"
     [ -r "$ANALYZE_DNS_LOG" ] || return 0
@@ -8984,13 +10265,17 @@ analyze_dns_queries(){
             if(id==""){ next }
             q=""; req="";
             for(i=1;i<=NF;i++){ if($i ~ /^query\[/) q=$(i+1); if($i=="from") req=$(i+1); }
+            gsub(/[^A-Za-z0-9._-]/,"",q);
             if(q!="" && req==ip){ d[id]=q; if(!(q in seen)){ seen[q]=1; ord[++n]=q } }
+            if(!(id in d)) next;
             for(i=1;i<NF;i++){
-                if(($i=="reply"||$i=="cached") && $(i+2)=="is" && $(i+3) ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && (id in d))
-                    ips[d[id]] = ips[d[id]] "," $(i+3);
+                if(($i=="reply"||$i=="cached") && $(i+2)=="is" && $(i+3) ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/){
+                    q=d[id]; if(index(ips[q] ",", "," $(i+3) ",")==0) ips[q] = ips[q] "," $(i+3);
+                }
+                if($i=="config" && $(i+2)=="is" && $(i+3)=="NXDOMAIN") nx[d[id]]=1;
             }
         }
-        END{ for(k=1;k<=n;k++){ q=ord[k]; s=ips[q]; sub(/^,/,"",s); print q"\t"s } }
+        END{ for(k=1;k<=n;k++){ q=ord[k]; s=ips[q]; sub(/^,/,"",s); print q"\t"(s==""?"-":s)"\t"((q in nx)?"nx":"-") } }
     ' "$ANALYZE_DNS_LOG"
 }
 
@@ -8999,8 +10284,8 @@ analyze_dns_queries(){
 # ring buffer, publish. Self-tears-down on timeout (the no-stop path).
 analyze_loop(){
     local ip="$1" policy="$2" started="$3"
-    local router_ip lan_pre deadline now sz
-    router_ip=$(get_router_ip)
+    local router_ip lan_pre deadline now sz tun_ip
+    router_ip=$(get_router_ip); tun_ip=$(tun_ip4)
     lan_pre=$(printf '%s' "$router_ip" | sed 's/\.[0-9]*$/./')
     deadline=$((started + ANALYZE_MAX_SECONDS))
     while [ -f "$ANALYZE_FLAG" ]; do
@@ -9009,37 +10294,51 @@ analyze_loop(){
         # Keep the query log from growing without bound on a busy LAN.
         if [ -f "$ANALYZE_DNS_LOG" ]; then
             sz=$(wc -c < "$ANALYZE_DNS_LOG" 2>/dev/null)
+            # In place: dnsmasq holds the file open. Until 1.5.32 a new one was moved over it, and from
+            # then on every name went into the deleted one — on a busy network the names in the list
+            # ran out after a minute.
             [ -n "$sz" ] && [ "$sz" -gt 262144 ] 2>/dev/null && \
-                { tail -c 131072 "$ANALYZE_DNS_LOG" > "${ANALYZE_DNS_LOG}.t" 2>/dev/null && mv "${ANALYZE_DNS_LOG}.t" "$ANALYZE_DNS_LOG"; }
+                { tail -c 131072 "$ANALYZE_DNS_LOG" > "${ANALYZE_DNS_LOG}.t" 2>/dev/null && cat "${ANALYZE_DNS_LOG}.t" > "$ANALYZE_DNS_LOG"; rm -f "${ANALYZE_DNS_LOG}.t"; }
         fi
         analyze_build_map
         # --- DNS-request rows: domains the device is TRYING to reach (the intent), captured at
         # query time. Verdict from the resolved IPv4(s): vpn_geo -> geo if any is in the set, else
         # direct; vpn_all -> vpn; direct -> direct. For vpn_geo we DEFER a domain (don't mark it
-        # seen) until it has resolved, so its verdict is real rather than a transient "unknown". ---
-        analyze_dns_queries "$ip" | while IFS="$(printf '\t')" read -r dom ipscsv; do
-            dom=$(printf '%s' "$dom" | tr -cd 'A-Za-z0-9._-')
-            [ -z "$dom" ] && continue
-            dkey="dns:$dom"
-            grep -qxF "$dkey" "$ANALYZE_SEEN" 2>/dev/null && continue
-            firstip=$(printf '%s' "$ipscsv" | cut -d, -f1)
-            verdict="direct"
-            if [ "$policy" = vpn_all ]; then
-                verdict="vpn"
+        # seen) until it has resolved, so its verdict is real rather than a transient "unknown".
+        # block, for any policy: the name is on our block lists (one pass over the conf for all the
+        # names denied since the last round), or not one of its addresses may be reached. The name Firefox
+        # asks to find out whether somebody filters here (blk_names) is no site: it is left out. ---
+        analyze_dns_queries "$ip" | awk -F'\t' -v s="$ANALYZE_SEEN" '
+            BEGIN { while ((getline l < s) > 0) S[l] = 1 }
+            !(("dns:" $1) in S) && $1 != "use-application-dns.net"' > "$ANALYZE_MAP.q"
+        awk -F'\t' '$3 == "nx" { print $1 }' "$ANALYZE_MAP.q" > "$ANALYZE_MAP.n"
+        blk_covers "$ANALYZE_MAP.n" > "$ANALYZE_MAP.b"
+        while IFS="$(printf '\t')" read -r dom ipscsv nx; do
+            [ "$ipscsv" = - ] && ipscsv=""
+            verdict=""
+            if [ "$nx" = nx ] && awk -F'\t' -v d="$dom" '$1 == d { f = 1; exit } END { exit !f }' "$ANALYZE_MAP.b"; then
+                verdict="block"
             elif [ -n "$ipscsv" ]; then
                 # Per resolved IP, the mode/exclusion/default-aware verdict; first non-direct wins.
                 for one in $(printf '%s' "$ipscsv" | tr ',' ' '); do
-                    [ -z "$one" ] && continue
-                    verdict=$(analyze_verdict "$policy" "$one")
-                    [ "$verdict" != direct ] && break
+                    _v=$(analyze_verdict "$policy" "$one")
+                    case "$_v" in
+                        block)  [ -n "$verdict" ] || verdict="block" ;;
+                        direct) verdict="direct" ;;
+                        *)      verdict="$_v"; break ;;
+                    esac
                 done
             else
-                case "$policy" in vpn_geo|vpn_geo_*) continue ;; esac   # geo: not resolved yet — retry
+                case "$policy" in
+                    vpn_geo|vpn_geo_*) continue ;;   # geo: not resolved yet — retry
+                    vpn_all)           verdict="vpn" ;;
+                esac
             fi
-            echo "$dkey" >> "$ANALYZE_SEEN"
-            echo "{\"t\":\"$(date '+%H:%M:%S')\",\"name\":\"$dom\",\"ip\":\"$firstip\",\"proto\":\"dns\",\"port\":\"\",\"verdict\":\"$verdict\"}" >> "$ANALYZE_ENTRIES"
-        done
-        analyze_flows "$ip" | while read -r proto dst dport; do
+            echo "dns:$dom" >> "$ANALYZE_SEEN"
+            echo "{\"t\":\"$(date '+%H:%M:%S')\",\"name\":\"$dom\",\"ip\":\"${ipscsv%%,*}\",\"ips\":\"$ipscsv\",\"proto\":\"dns\",\"port\":\"\",\"verdict\":\"${verdict:-direct}\"}" >> "$ANALYZE_ENTRIES"
+        done < "$ANALYZE_MAP.q"
+        analyze_flows "$ip" | while read -r proto dst dport nat; do
+            case "$dport" in -) dport="" ;; esac      # (no "[" here: a fork per flow every 2 s)
             # Skip LAN-local / router / loopback / multicast / broadcast destinations.
             case "$dst" in "$router_ip"|127.*|224.*|225.*|226.*|227.*|228.*|229.*|23[0-9].*|255.*|0.*) continue ;; esac
             [ -n "$lan_pre" ] && case "$dst" in "$lan_pre"*) continue ;; esac
@@ -9049,6 +10348,8 @@ analyze_loop(){
             name=$(awk -F'\t' -v ip="$dst" '$1==ip{print $2; exit}' "$ANALYZE_MAP" 2>/dev/null)
             [ -z "$name" ] && name="$dst"
             verdict=$(analyze_verdict "$policy" "$dst")
+            # On no list, yet it left with the tunnel's address: the WebRTC protection took it.
+            [ "$verdict" = direct ] && [ -n "$tun_ip" ] && [ "$nat" = "$tun_ip" ] && verdict="vpn"
             echo "{\"t\":\"$(date '+%H:%M:%S')\",\"name\":\"$name\",\"ip\":\"$dst\",\"proto\":\"$proto\",\"port\":\"$dport\",\"verdict\":\"$verdict\"}" >> "$ANALYZE_ENTRIES"
         done
         if [ -f "$ANALYZE_ENTRIES" ]; then
@@ -9061,7 +10362,7 @@ analyze_loop(){
     rm -f "$ANALYZE_FLAG"
     analyze_write "$ip" "$policy" false "$started"
     analyze_dns_log_off
-    rm -f "$ANALYZE_PID"
+    rm -f "$ANALYZE_PID" "$ANALYZE_MAP".[qnb]
 }
 
 # Start a capture for the device IP in the awg_analyze_device setting. Returns immediately
@@ -9095,7 +10396,7 @@ do_analyze_stop(){
     rm -f "$ANALYZE_FLAG"
     pid=$(cat "$ANALYZE_PID" 2>/dev/null)
     [ -n "$pid" ] && kill "$pid" 2>/dev/null
-    rm -f "$ANALYZE_PID" "$ANALYZE_SEEN" "$ANALYZE_MAP"
+    rm -f "$ANALYZE_PID" "$ANALYZE_SEEN" "$ANALYZE_MAP" "$ANALYZE_MAP".[qnb]
     analyze_dns_log_off
     ip=$(get_setting awg_analyze_device); ip=$(printf '%s' "$ip" | tr -cd '0-9.')
     pol=$(analyze_device_policy "$ip")
@@ -9210,6 +10511,9 @@ do_install_page(){
     #      a missing `conf-file=` as FATAL and won't start at all: the whole LAN loses DNS/DHCP
     #      and the router goes "unreachable" (field-confirmed on RT-AC68U, USB /opt). This guard
     #      makes a missing /opt non-fatal — dnsmasq starts clean. No-op when the files exist.
+    #   2a. the same for a conf that blocks names (local= lines) while there is no awg0: it survives a
+    #      reboot or a power cut on /opt, and a VPN that is not started (autostart off, a failed start)
+    #      would leave the names dead for the whole home, with nothing on the page to lift that.
     # UPGRADE: rewrite the tagged line every install_page (idempotent) — do NOT gate on
     # grep-not-found, or existing installs that carry only the older tunnel-DNS-only line never
     # gain the missing-conf guard. The paths are LITERAL (the hook runs standalone with no access
@@ -9222,7 +10526,7 @@ do_install_page(){
     # line lives in the POSTCONF hook and not in a persistent include: it re-evaluates on
     # every dnsmasq start, so a crashed/stopped server can never leave a dangling
     # `interface=` that would be fatal to the firmware's dnsmasq (the conf-file= lesson).
-    echo '. /usr/sbin/helper.sh; [ -f /tmp/.awg_tunnel_dns ] && { pc_delete "servers-file=" "$1"; pc_delete "resolv-file=" "$1"; }; [ -f /opt/amneziawg/dnsmasq_awg.conf ] || pc_delete "conf-file=/opt/amneziawg/dnsmasq_awg.conf" "$1"; [ -f /opt/amneziawg/dnsmasq_analyze.conf ] || pc_delete "conf-file=/opt/amneziawg/dnsmasq_analyze.conf" "$1"; [ -d /sys/class/net/awgs0 ] && pc_append "interface=awgs0" "$1"  # amneziawg dnsmasq guard' >> /jffs/scripts/dnsmasq.postconf
+    echo '. /usr/sbin/helper.sh; [ -f /tmp/.awg_tunnel_dns ] && { pc_delete "servers-file=" "$1"; pc_delete "resolv-file=" "$1"; }; [ -f /opt/amneziawg/dnsmasq_awg.conf ] || pc_delete "conf-file=/opt/amneziawg/dnsmasq_awg.conf" "$1"; [ -d /sys/class/net/awg0 ] || ! grep -q "^local=/" /opt/amneziawg/dnsmasq_awg.conf 2>/dev/null || pc_delete "conf-file=/opt/amneziawg/dnsmasq_awg.conf" "$1"; [ -f /opt/amneziawg/dnsmasq_analyze.conf ] || pc_delete "conf-file=/opt/amneziawg/dnsmasq_analyze.conf" "$1"; [ -d /sys/class/net/awgs0 ] && pc_append "interface=awgs0" "$1"  # amneziawg dnsmasq guard' >> /jffs/scripts/dnsmasq.postconf
 
     [ ! -f /jffs/scripts/services-start ] && echo "#!/bin/sh" > /jffs/scripts/services-start
     chmod +x /jffs/scripts/services-start 2>/dev/null
@@ -9301,6 +10605,13 @@ do_uninstall(){
         grep -vF "conf-file=$ANALYZE_DNS_CONF" "${DNSMASQ_INCLUDE}.tmp" > "${DNSMASQ_INCLUDE}.tmp2" 2>/dev/null
         mv "${DNSMASQ_INCLUDE}.tmp2" "$DNSMASQ_INCLUDE" 2>/dev/null
         rm -f "${DNSMASQ_INCLUDE}.tmp"
+    fi
+    # A do_stop that found the lock taken has left the blocking in place, and nobody is there to lift it
+    # any more: neither the rule in FORWARD nor the names dnsmasq holds in its memory.
+    if [ -f "$BLK_STATE" ]; then
+        blk_fw_drop
+        rm -f "$BLK_STATE" "$BLK_ON"
+        service restart_dnsmasq >/dev/null 2>&1
     fi
     pidof dnsmasq >/dev/null 2>&1 || service restart_dnsmasq >/dev/null 2>&1
 
@@ -9517,24 +10828,35 @@ repin_endpoint_route(){
 # --- Watchdog (called by cron every 5 min) ---
 
 # One-shot probe of the two things a firmware firewall restart clobbers ON SOME BUILDS while
-# the tunnel stays up: our mangle PREROUTING hook (the packet marking) and the table-$RT_TABLE
-# policy route. NB this is NOT the whole wipe surface: 3006.102.x rebuilds were field-caught
-# SPARING both of these while wiping the filter/nat/mangle-FORWARD base rules instead — that
-# class is covered by heal_base_rules below, not by this probe.
+# the tunnel stays up: our mangle PREROUTING hook (the packet marking; it stands for all the
+# rules of the chain, see where setup_firewall puts it in) and the table-$RT_TABLE policy route.
+# NB this is NOT the whole wipe surface: 3006.102.x rebuilds were field-caught SPARING both of
+# these while wiping the filter/nat/mangle-FORWARD base rules instead — that class is covered by
+# heal_base_rules below, not by this probe.
 # THREE-way verdict, because `iptables -C` exit codes are NOT binary:
 #   0 = both present; 1 = something is genuinely ABSENT (kernel table reads are atomic, so
-#       rc=1 is trustworthy; it also covers "chain gone" — same thing for us);
+#       rc=1 is trustworthy);
 #   2 = the PROBE ITSELF failed — table state UNKNOWN. iptables rc>=2 is lock/exec trouble,
 #       not absence: Entware iptables 1.4.21 takes the global xtables lock for EVERY op
 #       including -C (and no -w is available across the fleet), so a collision with any
 #       concurrent iptables exits rc=4 "Another app is currently holding the xtables lock";
 #       a sick binary gives 139, fork pressure its own codes.
+# One absence answers with rc=2 as well: when the CHAIN is gone, -C cannot even read the rule we
+# ask for ("Couldn't load target `AWG'"). The firmware leaves it so whenever it loads the whole
+# mangle table anew, as it does for traditional QoS and the bandwidth limiter (iptables-restore
+# without -n in qos.c; other rebuilds empty it, -F, or leave it alone). Up to 1.5.33 that passed for
+# a sick probe, and the watchdog never put the chain back. So the chain is then asked for by its name,
+# and only "no such chain" in as many words counts as absent: rc=1 alone will not do, 1.4.21 also
+# ends with it over a rule it cannot print.
 # Detail for the journal lands in AWG_MARKS_MISSING / AWG_MARKS_ERR (reset on each call).
 awg_marks_state(){
     AWG_MARKS_MISSING=""; AWG_MARKS_ERR=""
     local _rc _err
     _err=$(iptables -t mangle -C PREROUTING -j "$AWG_CHAIN" 2>&1); _rc=$?
     if [ $_rc -ge 2 ]; then
+        case "$(iptables -t mangle -S "$AWG_CHAIN" 2>&1)" in
+            *"No chain/target/match by that name"*) AWG_MARKS_MISSING="mangle chain $AWG_CHAIN"; return 1 ;;
+        esac
         AWG_MARKS_ERR="iptables -C rc=$_rc: $(printf '%s' "$_err" | tr '\n' ' ' | cut -c1-160)"
         return 2
     fi
@@ -9544,6 +10866,16 @@ awg_marks_state(){
     if [ $_rc -ge 2 ]; then AWG_MARKS_ERR="route probe rc=$_rc"; return 2; fi
     if [ $_rc -eq 1 ]; then AWG_MARKS_MISSING="policy route in table $RT_TABLE"; return 1; fi
     return 0
+}
+
+# Is all of that certainly in place? A sick probe gets a second look a second later.
+awg_marks_ok(){
+    awg_marks_state
+    case $? in
+        0) return 0 ;;
+        2) sleep 1; awg_marks_state ;;
+        *) return 1 ;;
+    esac
 }
 
 # One rule for heal_base_rules: -C probe with the 3-way rc discipline (rc=1 is the only
@@ -9618,11 +10950,7 @@ heal_base_rules(){
     # rules itself; don't interleave writes with it. (A dup from that race would be benign —
     # identical rules, drained at stop — but it's cheaper to not create it. A DEAD holder's
     # lock does not stand down the heal: the crashed op may be exactly why rules are missing.)
-    if [ -d "$LOCKDIR" ]; then
-        local _hp
-        _hp=$(cat "$LOCKDIR/pid" 2>/dev/null)
-        [ -n "$_hp" ] && kill -0 "$_hp" 2>/dev/null && return 0
-    fi
+    lock_held && return 0
     AWG_BASE_MISSING=""; AWG_BASE_SICK=""
     _heal_base_rule "INPUT accept"       filter -I INPUT   -i "$IFACE" -j ACCEPT
     _heal_base_rule "FORWARD accept in"  filter -I FORWARD -i "$IFACE" -j ACCEPT
@@ -9630,6 +10958,7 @@ heal_base_rules(){
     _heal_base_rule "TCPMSS clamp out"   mangle -A FORWARD -o "$IFACE" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
     _heal_tcpmss_in
     _heal_base_rule "MASQUERADE"         nat    -I POSTROUTING -o "$IFACE" -j MASQUERADE
+    blk_fw_heal "$_ctx"      # after the accepts: one that had to be put back stands above it now
     if [ -n "$AWG_BASE_MISSING" ]; then
         log_msg "Base firewall rules were wiped (firmware firewall restart?) — re-added: $AWG_BASE_MISSING [$_ctx]"
         awg_incident "base rules wiped ($AWG_BASE_MISSING) — re-added by $_ctx"
@@ -9800,7 +11129,7 @@ do_watchdog(){
     #   - heal only on TWO "absent" reads 2 s apart (a real firewall wipe is still gone
     #     2 s later; a lock blip is not; absent reads are atomic, so they need not be
     #     consecutive — an unknown between two absents doesn't un-confirm them);
-    #   - a sick probe (rc>=2) = state UNKNOWN: never tear down a possibly-working
+    #   - a sick probe (awg_marks_state says 2) = state UNKNOWN: never tear down a possibly-working
     #     firewall on it — log the reason (visible in the journal, so the field can
     #     confirm the mechanism) and let the next tick re-check.
     local _mstate=0 _mabsent=0 _mtry=1 _mblip=""
@@ -9815,8 +11144,13 @@ do_watchdog(){
         [ $_mtry -le 3 ] && sleep 2
     done
     if [ $_mabsent -ge 2 ]; then
-        log_msg "WATCHDOG: routing/marking incomplete ($AWG_MARKS_MISSING, confirmed by re-read), re-applying firewall/routes"
-        do_firewall_restart
+        # An operation begun since the look at the lock above (the tunnel probe alone takes seconds) has
+        # them down for the moment and puts them up again itself. One that ends right after this question
+        # is noticed under the lock ("recheck").
+        if ! lock_held; then
+            log_msg "WATCHDOG: routing/marking incomplete ($AWG_MARKS_MISSING, confirmed by re-read), re-applying firewall/routes"
+            do_firewall_restart recheck
+        fi
     elif [ $_mstate -ne 0 ]; then
         # Never reached a clean "intact" read, but couldn't confirm a wipe either
         # (persistent lock blips / a single unconfirmed absent). Nothing destructive.
@@ -9839,16 +11173,19 @@ do_watchdog(){
     # present) or stopped since (a stale chain hooked ahead of nothing). Act only on the drift —
     # cheap and idempotent — so we don't flush/rebuild the chain on every tick. (If the marking
     # heal above already ran do_firewall_restart, setup_xray_priority ran with it and this is a
-    # no-op.)
-    if is_running; then
+    # no-op.) An operation begun since the look at the lock above builds these chains itself: two
+    # writers would leave rules twice, or take down what the other has just put up.
+    if is_running && ! lock_held; then
         if xray_redirect_active; then
             iptables -t mangle -C PREROUTING -j "$AWG_PRIO_CHAIN" 2>/dev/null || {
                 log_msg "WATCHDOG: xray now capturing but AWG_PRIO absent — installing tunnel priority"
                 setup_xray_priority
+                webrtc_v6_follow_xray
             }
         elif iptables -t mangle -C PREROUTING -j "$AWG_PRIO_CHAIN" 2>/dev/null; then
             log_msg "WATCHDOG: xray no longer capturing — removing stale AWG_PRIO chain"
             cleanup_xray_priority
+            webrtc_v6_follow_xray
         fi
     fi
 }
@@ -10316,8 +11653,8 @@ do_firewall_restart(){
     # Fast path (the firewall-start hook passes "fast"): if the firmware's firewall restart
     # did NOT actually clobber our mangle hook or the tunnel routes, there's nothing to
     # rebuild — skip the full teardown+rebuild and its brief leak/blackhole window. Internal
-    # callers (awgupdategeo, update_geo, watchdog heal) call WITHOUT "fast" to force a full
-    # rebuild (e.g. to reload a freshly downloaded ipset).
+    # callers (awgupdategeo, update_geo) call WITHOUT "fast" to force a full rebuild (e.g. to
+    # reload a freshly downloaded ipset); the watchdog passes "recheck", see below.
     # awg_marks_state (not a bare -C): an xtables-lock blip used to read as "clobbered" and
     # burn a needless full rebuild. Verified-present (0) skips; a sick probe retries once,
     # then falls through to the rebuild — the safe default right after a REAL firewall
@@ -10327,16 +11664,24 @@ do_firewall_restart(){
     # MASQUERADE gone → geo LAN one-way-dead for 3 h while this path kept skipping). The
     # skip therefore re-asserts the base rules inline — six -C probes when nothing is wrong,
     # a targeted re-add (no teardown, no blackhole window) when the firmware ate them.
-    if [ "$1" = "fast" ]; then
-        awg_marks_state
-        case $? in
-            0) heal_base_rules "firewall-start"; return 0 ;;
-            2) sleep 1
-               awg_marks_state && { heal_base_rules "firewall-start"; return 0; } ;;
-        esac
-    fi
+    # Not while another operation is at work: part of what it has put up may be gone (the accepts and
+    # MASQUERADE of a start, which it will not look at again), the rest is still to come. That look has
+    # to wait for its end, under the lock below.
+    if [ "$1" = "fast" ] && ! lock_held && awg_marks_ok; then heal_base_rules "firewall-start"; return 0; fi
     log_msg "Firewall restart detected, re-applying routes and rules"
+    blk_warm
     acquire_lock || { log_msg "Cannot acquire lock, aborting firewall restart"; return 1; }
+    # A Stop that came first took everything down: rules put up now would have nobody to take them away again.
+    is_running || { release_lock; return 0; }
+    # Whoever sent us here ("fast", or the watchdog's "recheck") looked a while ago: blk_warm and the wait
+    # for the lock lie in between. An operation that has come and gone since has put everything up anew,
+    # and nobody should lose the VPN for another 10-15 s over that.
+    if [ -n "$1" ] && awg_marks_ok; then
+        [ "$1" = "fast" ] && heal_base_rules "firewall-start"      # (the watchdog does that itself)
+        release_lock
+        log_msg "Routes and rules are in place by now — nothing to re-apply"
+        return 0
+    fi
 
     # --- Tear down current routing + firewall (mirror do_stop; drain = remove every copy) ---
     ipt_drain -D INPUT -i "$IFACE" -j ACCEPT
@@ -10528,6 +11873,7 @@ do_service_event(){
             # the one running — the Apply's edits then show as "pending restart" (conf_pending).
             # When it differs (a switch saved but its restart dropped, an override that stopped
             # matching) say so and apply only the firewall/policy side.
+            is_running && blk_warm
             if acquire_lock; then
                 if is_running; then
                     local _rs="" _rx=""
@@ -10627,9 +11973,11 @@ case "$1" in
         # awgsaveconf event uses. Called by amneziawg_server.sh when its peer list (or a
         # peer's policy) changes / on server start-stop, so setup_firewall re-reads
         # server_peer_policy_entries. No-op while the client tunnel is down.
-        if is_running && acquire_lock; then
-            arm_lan_deadman "$(pidof amneziawg-go 2>/dev/null | awk '{print $1}')"
-            setup_firewall
+        if is_running && { blk_warm; acquire_lock; }; then
+            if is_running; then
+                arm_lan_deadman "$(pidof amneziawg-go 2>/dev/null | awk '{print $1}')"
+                setup_firewall
+            fi
             release_lock
         fi
         update_status

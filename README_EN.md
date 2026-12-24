@@ -73,14 +73,16 @@ See [CHANGELOG.md](CHANGELOG.md) for the full changelog (in Russian).
 - **Multiple geo policies** -- independent geo policies as tabs (up to 8); each with its own GeoIP / GeoSite / GeoCustom / Antifilter set, chosen per device. Identical lists download once into a shared pool
 - **Policy mode** -- *include* (only the lists go via VPN) or *exclude* (everything goes via VPN **except** the lists)
 - **Pointwise exclusions** -- own domains/IPs/files/URLs carved out of a policy (or, in exclude mode, carved back in)
+- **Blocking (blackhole)** -- lists that open on no device at home: ads and trackers, adult sites, your own domains and subnets, lists by link (since 1.5.33, see [Blocking](#blocking-blackhole))
 - **GeoIP service routing** -- IP ranges for Telegram, Google, Netflix, Twitter, etc. via [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)
 - **GeoSite domain routing** -- domain lists via [v2fly/domain-list-community](https://github.com/v2fly/domain-list-community) + dnsmasq ipset
 - **Geo Antifilter** -- ready-made lists of resources blocked in Russia via [antifilter.download](https://antifilter.download/)
 - **GeoCustom — own entries** -- manual domains, CIDR subnets, own files and URL sources
-- **Traffic analyzer** -- per device, see which domains/connections go via VPN vs direct; add captured items to a chosen geo policy in one click
+- **Traffic analyzer** -- per device, see which domains/connections go via VPN, which go direct and which are blocked; one button sends what you tick (domains, addresses, whole subnets) to the lists of a policy, to its pointwise exclusions or to the block lists (see [Traffic analysis](#traffic-analysis))
 - **DNS interception** -- forces DNS through dnsmasq, blocks DoH/DoT for reliable geo routing
 - **DNS via tunnel** -- optionally the whole LAN resolves through the config's DNS servers inside the tunnel (provider-internal resolvers like `100.64.0.1` work too); ISP DNS poisoning is out of the picture, and the firmware DNS returns automatically when the tunnel goes down
 - **Kill switch** -- optional fail-closed mode: if the tunnel dies unexpectedly (daemon crash), traffic of VPN-policied devices is blocked instead of leaking to the WAN in the clear
+- **WebRTC leak protection** -- optional, for devices with a geo policy: the WebRTC connections that tell a site your provider's address go through the tunnel or are blocked (since 1.5.31, details and limits in the [FAQ](#faq))
 - **Compatibility mode** -- peaceful coexistence with co-resident DPI tools (zapret/zapret2, xray/XRAYUI, b4): auto-detection, operation without the `:53` intercept, a dedicated routing table that never collides with theirs
 - **Priority over Xray** -- while XRAYUI runs in "redirect all traffic" mode, devices with a **VPN: all traffic** policy or an include-mode geo policy automatically get priority into the tunnel **ahead of Xray** (an `AWG_PRIO` chain at the top of PREROUTING, since 1.3.12); the rest of the LAN — and an exclude-mode "Direct by lists" geo policy — keeps using Xray, and Xray's own rules are left untouched
 - **Self-healing** -- a post-start health check (ping/TCP/handshake through the tunnel) with auto-rollback of a dead tunnel, a 5-minute watchdog (revives a fallen tunnel, repairs rules after firewall restarts), and a deadman guard against losing the LAN
@@ -191,7 +193,7 @@ All policies feed **one** tunnel — only *which* destinations enter it differs 
 
 > Exclude mode pulls nearly all traffic into the tunnel (like "all traffic", with carve-outs) — keep that in mind when coexisting with zapret/Xray/b4.
 
-**Pointwise exclusions** — a block at the end of the tab (own domains/IPs/subnets/files/URLs). Its entries behave as exceptions respecting the mode: in include mode they go **direct** (carved out of the VPN), in exclude mode — **into the VPN**. Handy when a large list (e.g. a GeoSite category) drags in too much.
+**Pointwise exclusions** — a block at the end of the tab (own domains/IPs/subnets/files/URLs). Its entries behave as exceptions respecting the mode: in include mode they go **direct** (carved out of the VPN), in exclude mode — **into the VPN**. Handy when a large list (e.g. a GeoSite category) drags in too much. [Traffic analysis](#traffic-analysis) shows which domains and addresses to exclude, and adds them with one button.
 
 ### GeoIP Service Lists
 
@@ -227,12 +229,58 @@ The full `domains.lst` (1.4M domains / 27 MB) is deliberately not offered — it
 
 ### GeoCustom — own entries
 
-- **Own domains** -- domains comma- or newline-separated (e.g. `example.com,service.org`)
+- **Own domains** -- domains comma- or newline-separated (e.g. `example.com,service.org`), subdomains included
 - **Own IPs / subnets** -- IP/CIDR comma-separated (e.g. `8.8.8.8,1.1.1.0/24`)
 - **Own files** -- named lists you can paste/edit right in the UI or upload from a file (domain → DNS, IP/subnet → ipset; `#` lines are comments)
 - **URL sources** -- links to downloadable lists of the same format
 
 The same fields exist in the **"Pointwise exclusions"** block — but there they act as exceptions (see [Geo policies](#geo-policies-tabs)).
+
+A list by link may also be a hosts file, a dnsmasq list or an AdBlock / AdGuard filter: of a filter only the rules for a whole domain are taken (`||site.com^`).
+
+### Traffic analysis
+
+Open the analysis with the icon next to a device in Device Rules, press "Start" and open the site or the app on that device. The table fills with the names the device asks for (the DNS tag) and with its connections; next to each stands where it goes and who owns the address.
+
+Tick the rows you need, choose a geo policy and press a button. The addon works out from the policy's mode which list the entry belongs to:
+
+| Button | Policy "Route the lists via VPN" | Policy "Lists go direct, everything else via VPN" |
+|--------|----------------------------------|---------------------------------------------------|
+| **Via VPN** | the policy's lists (GeoCustom) | "Pointwise exclusions" |
+| **Direct** | "Pointwise exclusions" | the policy's lists (GeoCustom) |
+| **Block** | [Blocking](#blocking-blackhole) — for all devices at home, no policy needed | the same |
+
+**Subnets.** A click on an owner takes the subnet that holds this address. "Take their subnets instead" does the same for all ticked rows, "Take all networks of this owner" takes every network of the same autonomous system, its number (AS…) is on the button. A long list goes in as a link, and the router downloads it itself. Big companies, Google for example, have several such systems: click the owner of the other addresses too. Your browser looks up subnets and owners at outside services: ipwho.is, RIPE, jsDelivr (GitHub if it does not answer).
+
+Nothing changes until "Apply". Example: a bank's app does not work through the VPN — tick its domains in the analysis, press "Direct", close the window and press "Apply". Lists do not affect a device with "VPN: all traffic": first give it a geo policy with the mode "Lists go direct, everything else via VPN".
+
+### Blocking (blackhole)
+
+The section "Blocking (blackhole) — for all devices" stands below the geo policies (since 1.5.33). Sites and addresses from its lists do not open **on any device at home**, whatever its policy.
+
+| Field | What goes in |
+|-------|--------------|
+| **GeoSite service lists** | categories of domains: ads and trackers — `category-ads-all`, adult sites — `category-porn`, telemetry — `category-telemetry` |
+| **Custom domains** | blocked together with their subdomains |
+| **Custom IPs / subnets** | everything that runs on such an address is blocked with it |
+| **GeoIP service lists** | the same for whole services; country codes, `google` or `cloudflare` take lots of ordinary sites with them |
+| **URL sources** | a plain list, a hosts file or an AdBlock / AdGuard filter |
+| **Never block** | domains, IPs and subnets that stay open even if they are on the lists above |
+| **Pause** | block nothing for now, keep the lists |
+
+For a blocked domain the router's DNS answers that there is no such name, and connections to blocked addresses are refused at once, so pages do not hang waiting. The heading of the section shows how many domains and ranges are in force now.
+
+**A site broke?** Open the traffic analysis of your device, press "Start" and open the site. Tick the rows marked "Blocked", press "Unblock", close the window and press "Apply". It is these rows that matter: most of the time a site breaks because of somebody else's domain that it loads.
+
+Good to know:
+
+- Blocking works **while the VPN is on**. While it is stopped, restarting or switching profiles, everything opens.
+- It holds for the whole network at once: the router's DNS answers every device the same. Rules for single devices are what AdGuard Home, for example, can do.
+- Domains are blocked by the router's DNS. Switch off "Private DNS" on Android and "Secure DNS" in the browser: with a DNS of its own a device gets around the blocking, and with DNS interception on, an Android phone may even lose the internet. In compatibility mode (no DNS interception) it is easiest to get around. This is no parental control.
+- If AdGuard Home runs on the router, block domains there: the devices ask it. In the guest networks of 3006 firmware only the blocking of addresses works.
+- Addresses are blocked over IPv4 only. The addresses of blocked domains are not blocked: thousands of sites run on one address, and a list of ads would take ordinary ones with it.
+- Ads inside YouTube videos and social feeds stay: they come from the same addresses as the content.
+- Big lists are limited by the router's memory: up to 20,000 domains with 256 MB, up to 100,000 with 512 MB, up to 250,000 with 1 GB and more. On firmware with strict memory accounting (gnuton 388.11, for example) it is up to 20,000 with 512 MB and up to 100,000 with 1 GB and more, with an old dnsmasq (before 2.86) up to 5,000 on any router. The section says so when not all domains fit; for addresses the log does. "Custom domains" always count. With lists of that size "Apply" may take up to a minute.
 
 ### Server mode — inbound connections (v1.3.0)
 
@@ -381,6 +429,8 @@ Internet <-- awg0 (tunnel) <-- iptables mangle chain AWG <-- br0 (LAN devices)
                                   fwmark 0x100 -> routing table 300 -> awg0
 ```
 
+Blocking stands apart from the policies: domains are `local=/…/` lines in dnsmasq's configuration, addresses are the ipset `awg_blk` (with `awg_blk_x` for what must not be blocked) and the chain `AWG_BLK` at the top of `FORWARD`.
+
 **Server** (inbound connections; its own interface and daemon, the client part is untouched):
 
 ```
@@ -456,7 +506,8 @@ A: Yes. Verified live on a GT-AX6000 with Adaptive QoS (Trend Micro): to QoS the
 Honest limitations:
 - **per-app and per-device QoS priorities don't apply to traffic inside the tunnel** — QoS can't see that it's YouTube from the TV in there; that's a property of any router VPN, not of the addon. Prioritizing/limiting the tunnel as a whole works; direct devices classify as usual;
 - on weaker routers mind the combined CPU load: the QoS DPI engine + amneziawg-go's userspace crypto;
-- an unlikely but possible packet-mark conflict mainly concerns **traditional QoS** (Adaptive on HND platforms marks at the kernel/conntrack level and doesn't sit in iptables ahead of our chain). The symptom is unambiguous: after enabling QoS, geo devices stop going through the tunnel — grab the diagnostics (it shows the AWG chain and counters) and write to the chat.
+- **Bandwidth Limiter**: if a device has a limit, the firmware takes its traffic before it reaches the addon's rules. Under a Geo policy or the default policy such a device goes past the VPN. Give it «VPN: all traffic» or remove the limit;
+- with the other QoS types a packet-mark conflict is unlikely (Adaptive on HND platforms marks at the kernel/conntrack level and doesn't sit in iptables ahead of our chain). If geo devices still don't go through the tunnel ten minutes after enabling QoS (by then the addon has put back the rules the firmware erased, since 1.5.34), grab the diagnostics (it shows the AWG chain and counters) and write to the chat.
 
 **Q: `ipset` prints `Warning: Kernel support protocol versions 6-6 while userspace supports protocol versions 6-7`?**
 
@@ -472,6 +523,32 @@ A: Press «Diagnostics». Since 1.5.30 the report tests the tunnel live (the `li
 - nothing comes back through the tunnel -- the router's setup is not the cause; look at the server or the provider (and try the same config in the provider's own client);
 - small requests pass, full-size packets do not -- lower the profile MTU (1280, for example) and restart the tunnel;
 - everything passes from the router -- the cause is on the device's side: its policy, its own DoH/DoT past the router, IPv6, a DPI-bypass tool or a firewall on the device itself. The per-device counters of marked packets are in the same report, in the routing section.
+
+**Q: The site opens through the VPN, yet the service still sees my provider's address. Is that WebRTC?**
+
+A: Possibly. With a geo policy only the listed addresses go through the VPN. On a page's request the browser asks a STUN server which address it is seen from (this is part of WebRTC, the technology for calls). The STUN server is not on the lists, so the question goes directly, and the page learns your provider's address. Since 1.5.31 the **"WebRTC leak protection"** setting in the "Routing policy" section closes this (off by default):
+
+| Value | What the site learns from a STUN server | Calls |
+|-------|------------------------------------------|-------|
+| **WebRTC through the VPN** | the VPN server's address | work, but through the VPN: higher delay |
+| **Block WebRTC** | nothing | in the browser they stop working or go on over TCP past the VPN (Google Meet, Teams, Webex), in messengers they partly stop working |
+
+Press "Apply" and reload the service's page. Good to know:
+
+- The protection covers devices with a geo policy. With "VPN: all traffic" there is no such leak if IPv6 is off on the router: all of the device's IPv4 goes through the tunnel.
+- With "WebRTC through the VPN", sites you open directly see the VPN address too. If that makes them notice the VPN, choose blocking.
+- With a policy in the "Lists go direct, everything else via VPN" mode WebRTC takes the tunnel anyway. Only STUN servers that are on its lists (a country list may hold some) are asked directly. Blocking covers those too. Mind this in the advice below: with such a policy it is the other way round, its lists go directly and its pointwise exclusions go through the VPN.
+- The policy's pointwise exclusions, connections inside your network, Tailscale and Syncthing are left alone.
+- Other programs and devices that need your real address for direct connections (Moonlight, an IP phone, a game console, a call server of your own) may stop connecting directly. Add their STUN server (`stun.moonlight-stream.org` for Moonlight) to the pointwise exclusions or give the device the "Direct" policy. Any website can learn your address through an excluded server too, so do not exclude shared ones such as `stun.l.google.com`.
+- WebRTC over IPv6 is refused for the whole network, because IPv6 does not enter the tunnel. Browsers fall back to IPv4.
+- Finish running calls before you switch the protection on, change its mode or the policies, or restart the VPN: a call may break off, and one that goes through the VPN may go on directly.
+- If a second VPN client on the router (the built-in WireGuard one, for example) has the same tunnel address as the addon and carries the rest of a geo device's traffic, choose blocking: with "WebRTC through the VPN", UDP connections through the second tunnel keep breaking. Two configurations of one provider (WARP, Proton) may have the same address.
+
+**The protection covers WebRTC only.** A site can also learn your provider's address from an ordinary request to any host that goes past the VPN. In that case add the service's domains to the geo policy ("Traffic analysis" in the device rules shows them) or give the device "VPN: all traffic" -- with IPv6 off on the router that is the only complete protection. Not covered either: WebRTC over TCP on any port except 3478 and 5349 (usually 443 and 80), and the IPv6 address a browser tells a page by itself once you have allowed that page the microphone or the camera (Chrome on Android even without that).
+
+**How to tell whether WebRTC is the cause.** Open the service in Firefox with WebRTC switched off: `about:config` → `media.peerconnection.enabled` → `false`. If the service works now, WebRTC was the cause and the setting will help. If not, the service learns the address some other way.
+
+**How to check the protection.** Add the test site, for example [browserleaks.com](https://browserleaks.com/webrtc), to the geo policy, so that it opens through the VPN, and press "Apply". The WebRTC address must then equal the page's ordinary address, i.e. the VPN's, or be absent with blocking. If you open the test directly, your provider's address is the ordinary one, and the site may call the difference a leak although the protection works. ipleak.net does not suit this check: its STUN server is the same domain, so once the site is in the geo policy it goes through the VPN without the protection as well. Most tests, browserleaks.com included, ask Google's STUN server. If `google` is on your lists, that server goes through the VPN without the protection as well: check in the "Block WebRTC" mode then, there must be no WebRTC address. If it is not, a test without the protection may show no address at all, because from Russia that server is often unreachable directly. A leak is still possible: a service may have a STUN server of its own.
 
 ## Authors
 
