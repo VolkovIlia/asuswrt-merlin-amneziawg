@@ -1,14 +1,16 @@
 #!/bin/sh
-# Lab for blocking (awg_blk_*, 1.5.33), for the traffic analysis and for the watchdog: the addon's REAL
-# backend (setup_firewall, heal_base_rules, cleanup_firewall, do_analyze_start, do_watchdog …) with a real
-# dnsmasq, ipset and iptables, and real questions and packets from devices of all policies.
+# Lab for blocking (awg_blk_*, 1.5.33), for the traffic analysis, for the watchdog and for devices with a speed
+# limit in the firmware (limiter_*, 1.5.35, in limiter.sh): the addon's REAL backend (setup_firewall,
+# heal_base_rules, cleanup_firewall, do_analyze_start, do_watchdog …) with a real dnsmasq, ipset, iptables and
+# tc, and real questions and packets from devices of all policies.
 #
-# Manual (not part of CI), needs docker:   sh tests/lab/blocking-docker.sh [blocking] [lifecycle] [pause] [besides] [too_long] [drive] [moves] [download] [analyzer_geo] [analyzer_direct] [analyzer_all] [xray] [watchdog] [midway]
+# Manual (not part of CI), needs docker:   sh tests/lab/blocking-docker.sh [blocking] [lifecycle] [pause] [besides] [too_long] [drive] [moves] [download] [analyzer_geo] [analyzer_direct] [analyzer_all] [tunnel_dns] [xray] [watchdog] [midway] [lock_taken] [segments] [limiter_ip] [limiter_be] [limiter_default] [limiter_life] [limiter_race] [limiter_wan2] [limiter_guests] [limiter_xray] [limiter_webrtc]
 #   V=1 ...                        print every check, and the addon's journal at the end
 #   TEST_SOURCE=addon/x.sh ...     another copy of the backend, a path inside the repository
 # Each scenario gets a privileged container of its own without any network: the addon writes to /opt,
 # /jffs and /tmp there as it does on a router, and nothing outside is touched. The kernel is that of
-# the docker host and needs ip_set (hash:net), xt_set, xt_conntrack, REJECT and, for "xray", TPROXY.
+# the docker host and needs ip_set (hash:net), xt_set, xt_conntrack, REJECT, TPROXY for the two scenarios
+# with Xray, xt_mac, xt_iprange, xt_u32, sch_htb, sch_fq_codel, cls_fw and cls_u32 for limiter_*.
 # The image awg-blocking-lab is built on the first run (about 100 MB; docker rmi awg-blocking-lab).
 #
 #   A .10 Geo policy, B .11 direct, C .12 all traffic, D .13 not in the device list (br0, 192.168.50.x),
@@ -24,7 +26,7 @@ if [ -z "${AWG_LAB_IN:-}" ]; then
 FROM alpine:3
 RUN apk add --no-cache dnsmasq ipset iptables iptables-legacy iproute2 conntrack-tools bind-tools busybox-extras python3 openssl
 EOF
-    [ $# -gt 0 ] || set -- blocking lifecycle pause besides too_long drive moves download analyzer_geo analyzer_direct analyzer_all xray watchdog midway
+    [ $# -gt 0 ] || set -- blocking lifecycle pause besides too_long drive moves download analyzer_geo analyzer_direct analyzer_all tunnel_dns xray watchdog midway lock_taken segments limiter_ip limiter_be limiter_default limiter_life limiter_race limiter_wan2 limiter_guests limiter_xray limiter_webrtc
     OUT=$(mktemp -d) || exit 3; trap 'rm -rf "$OUT"' EXIT
     for s in "$@"; do
         ( MSYS_NO_PATHCONV=1 docker run --rm --privileged --network none -e AWG_LAB_IN="$s" -e V="${V:-}" \
@@ -247,6 +249,19 @@ awg_blk_domains ads.example,plain.example
 X
     router setup_firewall >/dev/null 2>&1; usleep 500000; router do_stop user >/dev/null 2>&1; settle
     is 'stopped in the middle of a start: open, DNS is left alone' "$(visit B plain.example) $(intercepted) $(iptables -S FORWARD | grep -c 'dport 853\|dport 443')" "isp 0 0"
+    # ... and in the very moment in which that job puts the interception up, rule by rule. It is held up at the first of them:
+    # until the Stop is through, or only until the Stop has taken down what it found (the interface goes later).
+    ipt=$(which iptables); ipr=$(which ip); last='-i br0 -d 149.112.112.112 -p udp --dport 443 -j REJECT'
+    printf '%s\n' '#!/bin/sh' "case \"\$*\" in *'-C PREROUTING -i br0 -p udp --dport 53 -j DNAT'*) mkdir /tmp/raced 2>/dev/null && { n=0; until sh /tmp/go_on || [ \$n -ge 1000 ]; do usleep 20000; n=\$((n + 1)); done; } ;; esac" "exec $ipt \"\$@\"" > /tmp/bin/iptables
+    printf '%s\n' '#!/bin/sh' "[ \"\$*\" != 'link del awg0' ] || [ ! -f /tmp/late ] || { n=0; until $ipt -C FORWARD $last 2>/dev/null || [ \$n -ge 1000 ]; do usleep 20000; n=\$((n + 1)); done; usleep 300000; }" "exec $ipr \"\$@\"" > /tmp/bin/ip
+    for r in '[ -f /tmp/stopped ]' '[ ! -f /tmp/.awg_dns_ip ]'; do
+        rm -rf /tmp/raced /tmp/stopped /tmp/late; echo "$r" > /tmp/go_on; case "$r" in *stopped*) ;; *) echo > /tmp/late ;; esac
+        $ipr link add awg0 type dummy; $ipr link set awg0 up; chmod +x /tmp/bin/iptables /tmp/bin/ip; router setup_firewall >/dev/null 2>&1
+        n=0; while [ ! -d /tmp/raced ] && [ $n -lt 200 ]; do usleep 50000; n=$((n+1)); done
+        router do_stop user >/dev/null 2>&1; echo > /tmp/stopped; settle
+        is "…while the job is putting the interception up, held until $r" "$([ -d /tmp/raced ] || echo 'NOT HIT, ')$(intercepted) $(iptables -S FORWARD | grep -c 'dport 853\|dport 443')" "0 0"
+        chmod -x /tmp/bin/iptables /tmp/bin/ip; iptables -t nat -F PREROUTING; iptables -F FORWARD; fw_forward
+    done
 }
 
 # a home where everything goes direct and one name is blocked, or was
@@ -459,7 +474,7 @@ analyzer_direct(){ analyzer B 11 direct direct; }
 analyzer_all(){ analyzer C 12 vpn vpn; }
 analyzer(){
     ns=$1; listed=$3; other=$4
-    echo 'local=/userlocal.example/' >> /tmp/dnsmasq.base
+    printf '%s\n' 'local=/userlocal.example/' 'server=/silent.example/9.9.9.7' >> /tmp/dnsmasq.base      # (nobody listens there)
     settings <<X
 $DEVICES
 awg_geo_custom_domains yt.example
@@ -469,6 +484,7 @@ awg_blk_allow good.ads.example
 awg_analyze_device 192.168.50.$2
 X
     apply; router do_analyze_start >/dev/null 2>&1; usleep 200000; settle
+    dns $ns silent.example >/dev/null &
     for n in yt.example x.ads.example good.ads.example plain.example addr.example two.example cn.example userlocal.example; do dns $ns $n >/dev/null; dns $ns $n AAAA >/dev/null; done
     go $ns tcp 192.0.2.70 >/dev/null; go $ns udp 192.0.2.40 >/dev/null; go $ns tcp 5.5.5.5 >/dev/null
     sleep 5
@@ -483,8 +499,9 @@ for e in json.load(open('/www/user/awg_analyze.htm'))['entries']:
     is "a name whose address is blocked" "$(row addr.example dns)" "block 5.5.5.5"
     is "one address of two is blocked" "$(row two.example dns)" "$other 192.0.2.41,5.5.5.5"
     is "the name asked for, not the CDN's" "$(row cn.example dns) / $(row cn.example flow)" "$other 192.0.2.70 / $other "
-    # (a Geo device: a name that never got an address has no route to show, and no row)
-    is "a name the user's own dnsmasq refuses is not ours" "$(row userlocal.example dns)" "$([ $listed = $other ] && echo "$other ")"
+    is "a name the user's own dnsmasq refuses is not ours, but there is no address" "$(row userlocal.example dns)" "noaddr "
+    n=0; while [ -z "$(row silent.example dns)" ] && [ $n -lt 15 ]; do sleep 1; n=$((n+1)); done
+    is "a name the DNS server does not answer" "$(row silent.example dns)" "nodns "
     # the query log is cut in place: dnsmasq keeps writing to the file it has open
     log=$(sed -n 's/^log-facility=//p' /opt/amneziawg/dnsmasq_analyze.conf); inode=$(ls -i "$log" | awk '{print $1}')
     awk 'BEGIN { for (i = 0; i < 4000; i++) print "Dec 24 02:00:00 dnsmasq[1]: 9" i " 192.168.50.99/1234 query[A] filler" i ".example from 192.168.50.99" }' >> "$log"
@@ -538,7 +555,7 @@ X
     tick(){ : > /www/user/awg_log.htm; router do_watchdog >/dev/null 2>&1; settle; }
     # how often the rules were put up anew, and what the watchdog had to say about them
     said(){ echo "$(journal | grep -c 'Firewall/routes re-applied') $(journal | sed -n 's/.*WATCHDOG: .*marking \([^,]*\).*/\1/p')"; }
-    chains(){ echo "$(iptables -t mangle -S PREROUTING | grep -c -- '-j AWG$') $(iptables -t mangle -S AWG 2>/dev/null | grep -c MARK)"; }
+    chains(){ echo "$(iptables -t mangle -S PREROUTING | grep -c -- '^-A PREROUTING -j AWG$') $(iptables -t mangle -S AWG 2>/dev/null | grep -c MARK)"; }
     apply; rules=$(chains); tick                    # the first round puts up the base rules of do_start, which the lab leaves out
     is 'a listed name' "$(visit A yt.example)" vpn
     tick; is 'all is well: nothing to do' "$(journal)" ''
@@ -550,16 +567,12 @@ X
     qos; : > /www/user/awg_log.htm; router do_firewall_restart fast >/dev/null 2>&1; settle
     is 'the same through the firewall-start script' "$(said) $(visit A yt.example)" '1  vpn'
 
-    # What stays: a device with a limit in the bandwidth limiter. The firmware takes it out of PREROUTING before our jump is
-    # reached (the rules are those of add_bandwidth_limiter_rules), whoever puts the chain back. "All traffic" goes by an ip rule.
-    limiter(){
-        { printf '%s\n' '*mangle' ':PREROUTING ACCEPT [0:0]' ':OUTPUT ACCEPT [0:0]'
-          for i in "$@"; do printf -- "-A PREROUTING -s $i ! -d 192.168.50.1/255.255.255.0 -j %s\n" 'MARK --set-mark 30' RETURN; done; echo COMMIT; } | iptables-restore
-    }
-    limiter 192.168.50.10 192.168.50.12; tick
-    is 'the bandwidth limiter: rebuilt, but a device with a limit still goes past the VPN, unless it has "all traffic"' \
-        "$(said) $(chains) $(visit A yt.example) $(visit C yt.example)" "1 incomplete (mangle chain AWG $rules isp vpn"
-    limiter; tick; is '…without the limit through the VPN again' "$(said) $(visit A yt.example)" '1 incomplete (mangle chain AWG vpn'
+    # The bandwidth limiter does the same, and takes the devices with a limit out of PREROUTING before our jump is reached
+    # (more on that in the scenarios limiter_*).
+    restart_qos 192.168.50.10=0:8000:4000 192.168.50.12=1:8000:4000; tick
+    is 'the bandwidth limiter: rebuilt once, and a device with a limit goes through the VPN as well' \
+        "$(said) $(chains) $(visit A yt.example) $(visit C yt.example)" "1 incomplete (mangle chain AWG $rules vpn vpn"
+    restart_qos; tick; is '…switched off again: the firmware only empties the table' "$(said) $(visit A yt.example)" '1 incomplete (mangle PREROUTING hook vpn'
 
     flock /run/xtables.lock sleep 60 & usleep 200000; tick; kill $(pidof sleep) 2>/dev/null; usleep 200000
     is 'somebody holds the lock of iptables all the time: hands off' "$(said | cut -d: -f1) $(chains)" "0 probe inconclusive (iptables -C rc=4 $rules"
@@ -629,6 +642,142 @@ X
     with_script 'hit before the chain: the operation puts it up whole, the script sees to the masquerading only' '-t mangle -N AWG' "$empty" '1 1'
     with_script 'the firmware spares the marks (3006): the script waits all the same, and sees to the masquerading' '-A AWG -s 192.168.50.13' true '1 1'
 }
+
+# Somebody else is at iptables in the very moment in which a marking rule of ours goes in. No program there waits for
+# the lock: the call ends with 4. $WHO = which calls find it taken, each of them once; $LONG = for how many seconds.
+lock_taken(){
+    cp "$(readlink -f "$(which python3)")" /tmp/bin/amneziawg-go; /tmp/bin/amneziawg-go -c 'import time; time.sleep(600)' &
+    ipt=$(which iptables); all(){ iptables -t mangle -S AWG | grep '^-A'; }; anew(){ : > /www/user/awg_log.htm; echo > /tmp/.awg_chain_sig; }
+    cat > /tmp/bin/iptables <<X
+#!/bin/sh
+. /tmp/who
+case "\$*" in \$WHO) k=/tmp/held/\$LONG.\$(echo "\$*" | md5sum | cut -c1-9); mkdir -p /tmp/held; mkdir \$k 2>/dev/null && { flock /run/xtables.lock sleep \$LONG >/dev/null 2>&1 & usleep 60000; } ;; esac
+exec $ipt "\$@"
+X
+    echo 'WHO=nobody' > /tmp/who; chmod +x /tmp/bin/iptables
+    settings <<X
+awg_default_policy vpn_geo
+awg_clients 192.168.50.10,laptop,vpn_geo,;192.168.50.11,tv,direct,;192.168.50.12,ps,vpn_all,AA:BB:CC:DD:EE:0C;192.168.50.13,phone,vpn_geo,
+awg_geo_custom_ips 9.0.0.0/8
+awg_watchdog_hosts 192.0.2.10
+X
+    apply; all > /tmp/whole; n=$(wc -l < /tmp/whole)
+    is 'undisturbed' "$([ $n -ge 10 ] && echo many) $(go D tcp 9.0.0.9) $(go D tcp 5.0.0.9)" 'many vpn isp'
+    anew; echo "WHO='*-A AWG *'; LONG=0.3" > /tmp/who; apply
+    is 'the lock is taken for a moment when each of them goes in: none is lost' "$(ls /tmp/held | wc -l) $(all | cmp - /tmp/whole && echo whole)" "$n whole"
+    phone="WHO='*-A AWG -s 192.168.50.13*MARK*'"
+    anew; echo "$phone; LONG=4" > /tmp/who; apply
+    is 'for longer than anybody waits: the phone goes past the VPN, and that is said' "$(go D tcp 9.0.0.9) $(journal | grep -c 'WARNING: iptables was busy for too long')" 'isp 1'
+    apply; is '…the next Apply does not take that for whole' "$(all | cmp - /tmp/whole && echo whole) $(go D tcp 9.0.0.9)" 'whole vpn'
+    anew; echo "$phone; LONG=4.1" > /tmp/who; apply; sleep 2; : > /www/user/awg_log.htm; router do_watchdog >/dev/null 2>&1; settle
+    is '…nor does the watchdog' "$(all | cmp - /tmp/whole && echo whole) $(journal | grep -c 'WATCHDOG: routing/marking incomplete (a rule of chain AWG')" 'whole 1'
+}
+
+# The field case behind 1.5.35: "DNS via tunnel" is on, and the DNS server of the VPN does not answer for some sites (here
+# .ru) that go past the tunnel. All the rest is as it should be. Who cannot open them, and who says why?
+tunnel_dns(){
+    postconf; ip rule add from 10.8.0.2 lookup 300 prio 100
+    # the firmware names its DNS servers in files, which our line in dnsmasq.postconf takes out
+    echo server=9.9.9.9 > /tmp/resolv.dnsmasq; echo nameserver 9.9.9.9 > /tmp/resolv.conf
+    sed -i '/^no-resolv$/d; s#^server=9.9.9.9$#servers-file=/tmp/resolv.dnsmasq\nresolv-file=/tmp/resolv.conf#' /tmp/dnsmasq.base
+    ip -n S addr add 100.64.0.1/32 dev lo; ip -n S route add local 100.64.0.0/24 dev lo; echo 100.64.0.1 > /opt/amneziawg/awg0.dns
+    printf '%s\n' no-resolv no-hosts bind-interfaces listen-address=100.64.0.1 cache-size=0 local-ttl=60 'address=/#/192.0.2.250' address=/yt.example/192.0.2.10 server=/ru/100.64.0.99 > /tmp/vpn.conf
+    ip netns exec S /tmp/bin/updns -C /tmp/vpn.conf --pid-file=/tmp/vpn.pid
+    printf '%s\n' '#!/bin/sh' 'for a; do case "$a" in *:443:*) case "$(python3 /src/tests/lab/blocking-docker.py try tcp "${a##*:}" 443)" in isp) printf 200; exit 0 ;; esac; exit 28 ;; esac; done; exit 7' > /tmp/bin/curl; chmod +x /tmp/bin/curl
+    report(){ AWG_LIB_MODE=1 sh -c '. "$0"; PATH="/tmp/bin:$PATH"; is_running(){ :; }; diag_tunnel_probes' "$SCRIPT" > /tmp/report 2>&1; }
+    everybody(){ for n in A B D; do visit $n ya.ru; done | tr '\n' ' '; }
+    with(){ settings <<X
+awg_default_policy direct
+awg_clients 192.168.50.10,laptop,vpn_geo,;192.168.50.11,tv,direct,
+awg_geo_custom_domains yt.example
+awg_watchdog_hosts 192.0.2.10
+awg_tunnel_dns $1
+X
+        apply; }
+    with 1; is 'a site on the lists' "$(visit A yt.example)" vpn
+    is 'a Russian one: the Geo device, one that goes direct, one without a rule' "$(everybody)" 'nodns nodns nodns '
+    report; is 'the report compares and says it' "$(grep -c '\.ru : NO ADDRESS; the DNS server on the WAN says 192.0.2.250, and that opens' /tmp/report) $(grep -c 'NOTE: the DNS servers of the VPN (100.64.0.1) gave no usable address for 4 of 4' /tmp/report)" '4 1'
+    echo 'server=/ru/9.9.9.9' >> /jffs/configs/dnsmasq.conf.add; service restart_dnsmasq
+    is 'the way out that keeps the option: a line of the user, who asks somebody else about .ru' "$(everybody) $(visit A yt.example)" 'isp isp isp  vpn'
+    sed -i '/^server=/d' /jffs/configs/dnsmasq.conf.add; service restart_dnsmasq; is '…and without it again' "$(visit D ya.ru)" nodns
+    # The other kind, and what the tester had: an address of the VPN's own proxies, the same one for sites on the lists. It
+    # opens, but the Geo device takes it through the VPN, and nobody else sees that anything is wrong.
+    kill $(cat /tmp/vpn.pid); sed -i 's#^server=/ru/.*#address=/ru/192.0.2.77#; s#^address=/yt.example/.*#address=/yt.example/192.0.2.77#' /tmp/vpn.conf
+    ip netns exec S /tmp/bin/updns -C /tmp/vpn.conf --pid-file=/tmp/vpn.pid; service restart_dnsmasq
+    is 'the same address for a site on the lists and for Russian ones' "$(visit A yt.example) / $(everybody)" 'vpn / vpn isp isp '
+    report; is '…and the report says it' "$(grep -c '\.ru -> 192.0.2.77 : opens (http 200) \[Geo policy 1 sends this address into the VPN, but not 192.0.2.250' /tmp/report) $(grep -c 'NOTE: the DNS servers of the VPN (100.64.0.1) named addresses for 4 of 4 Russian sites' /tmp/report)" '4 1'
+    with 0; is 'the option is off' "$(everybody) $(visit A yt.example)" 'isp isp isp  vpn'
+    report; is '…and so says the report' "$(grep -c '\.ru -> 192.0.2.250 : opens (http 200)' /tmp/report) $(grep -c NOTE: /tmp/report)" '4 0'
+}
+
+# The other networks of the home: the guests (G) and somebody who has come home through the VPN server of the firmware (R,
+# 10.8.1.2 behind an interface called tun21). Devices that go into the tunnel have to reach them, and to answer them.
+segments(){
+    cp "$(readlink -f "$(which python3)")" /tmp/bin/amneziawg-go; /tmp/bin/amneziawg-go -c 'import time; time.sleep(600)' &
+    ip netns add R; ip link add tun21 type veth peer name eth0 netns R
+    remote(){ ip addr add 10.8.1.1/24 dev tun21; ip link set tun21 up; echo 0 > /proc/sys/net/ipv4/conf/tun21/rp_filter; }
+    for d in -i -o; do iptables -I FORWARD $d tun21 -j ACCEPT; done      # as the firmware does for its server
+    remote; ip -n R link set lo up; ip -n R addr add 10.8.1.2/24 dev eth0; ip -n R link set eth0 up; ip -n R route add default via 10.8.1.1
+    ping1(){ ip netns exec $1 ping -c1 -W1 $2 >/dev/null 2>&1 && printf 'ok ' || printf 'dead '; }
+    # R to the devices A, B, C, D, then A and C to the guest
+    reach(){ for h in 10 11 12 13; do ping1 R 192.168.50.$h; done; ping1 A 192.168.60.10; ping1 C 192.168.60.10; }
+    all='ok ok ok ok ok ok '; is 'before anything of ours' "$(reach)" "$all"
+    for m in vpn direct; do for d in direct vpn_all; do
+        settings <<X
+awg_default_policy $d
+awg_clients 192.168.50.10,laptop,vpn_geo,;192.168.50.11,tv,direct,;192.168.50.12,ps,vpn_all,
+awg_geo_mode $m
+awg_geo_custom_ips 9.0.0.0/8
+awg_watchdog_hosts 192.0.2.10
+X
+        apply; is "Geo mode $m, default policy $d" "$(reach)$(go C tcp 5.0.0.9)" "${all}vpn"
+    done; done
+    ip link set tun21 down; ip addr flush dev tun21; is 'the VPN server of the firmware is off: its route has gone with it' "$(ip route show table 300 | grep -c tun21)" 0
+    remote; router do_watchdog >/dev/null 2>&1; settle; is '…on again: the next round of the watchdog puts it back' "$(reach)" "$all"
+    r=$(ip route show table 300); router do_watchdog >/dev/null 2>&1; settle; is '…and the one after that has nothing to do' "$([ "$r" = "$(ip route show table 300)" ] && echo same)" same
+    # A row of the device list may name a whole network. It goes by the marks, and the row of a device in it counts more.
+    rules(){ ip rule | grep -c 'from 192.168.[56]0.0/24'; }
+    settings <<X
+awg_default_policy direct
+awg_clients 192.168.60.0/24,guests,vpn_all,
+awg_watchdog_hosts 192.0.2.10
+X
+    apply; is 'the guests as one row: all traffic' "$(go G tcp 5.0.0.9) $(go D tcp 5.0.0.9) $(rules)" 'vpn isp 0'
+    apply; is '…and after another Apply' "$(go G tcp 5.0.0.9) $(go D tcp 5.0.0.9) $(rules)" 'vpn isp 0'
+    sed -i 's/,vpn_all,/,direct,/; s/^awg_default_policy.*/awg_default_policy vpn_all/' /jffs/addons/custom_settings.txt
+    apply; is '…directly, against the default policy' "$(go G tcp 5.0.0.9) $(go D tcp 5.0.0.9)" 'isp vpn'
+    sed -i 's/^awg_clients.*/awg_clients /' /jffs/addons/custom_settings.txt
+    apply; is '…and the row is gone' "$(go G tcp 5.0.0.9)" 'vpn'
+    for c in 'direct vpn_all' 'vpn_geo direct' 'vpn_all direct'; do
+        settings <<X
+awg_default_policy ${c% *}
+awg_clients 192.168.50.0/24,home,${c#* },;192.168.50.10,laptop,vpn_geo,;192.168.50.11,tv,direct,;192.168.50.12,ps,vpn_all,
+awg_geo_custom_ips 9.0.0.0/8
+awg_watchdog_hosts 192.0.2.10
+awg_webrtc vpn
+X
+        apply; [ "${c#* }" = direct ] && n=isp || n=vpn
+        is "default ${c% *}, the home network ${c#* }: each device goes by its own row, the others by the network's" \
+            "$(go A tcp 9.0.0.9) $(go A tcp 5.0.0.9) $(go A stun 5.0.0.9) $(go B tcp 9.0.0.9) $(go C tcp 5.0.0.9) $(go D tcp 9.0.0.9) $(go D tcp 5.0.0.9)" "vpn isp vpn isp vpn $n $n"
+        is '…and the router itself stays out of it' "$(ip route get 5.0.0.9 from 192.168.50.1 | grep -c awg0) $(rules)" '0 0'
+    done
+    settings <<X
+awg_default_policy direct
+awg_clients 192.168.50.0/24,home,vpn_all,;192.168.50.8/30,two,direct,;192.168.50.13/24,mask,direct,
+awg_watchdog_hosts 192.0.2.10
+X
+    apply; is 'a smaller network counts more than the one around it, and a device with the mask of its network takes nobody along' "$(go A tcp 5.0.0.9) $(go C tcp 5.0.0.9) $(go D tcp 5.0.0.9)" 'isp vpn vpn'
+    settings <<X
+awg_default_policy direct
+awg_clients 192.168.50.0/24,home,vpn_geo,;192.168.50.12,ps,vpn_all,
+awg_geo_custom_ips 9.0.0.0/8
+awg_watchdog_hosts 192.0.2.10
+awg_webrtc block
+X
+    apply; is 'STUN is refused to the Geo devices of a network, not to one that goes into the VPN as a whole' "$(go C stun 5.0.0.9) $(go D stun 5.0.0.9 | cut -d' ' -f1) $(go D tcp 9.0.0.9)" 'vpn none vpn'
+}
+
+. /src/tests/lab/limiter.sh
 
 "$AWG_LAB_IN"
 [ -z "$V" ] || journal | tail -60

@@ -24,7 +24,7 @@ extract(){ sed -n "/^$1(){/,/^}/p" "$SRC"; }
 lib(){ : > "$TEST_TMP/lib.sh"; for _f in "$@"; do extract "$_f" >> "$TEST_TMP/lib.sh"; grep -q "^$_f(){" "$TEST_TMP/lib.sh" || fail "function $_f not found in the script"; done; }
 run_case(){ $TEST_SHELL "$TEST_TMP/case.sh" > "$TEST_TMP/result" 2> "$TEST_TMP/errors" || { cat "$TEST_TMP/result" "$TEST_TMP/errors" >&2; fail "case exited ($1)"; }; assert_eq "$(cat "$TEST_TMP/errors")" '' "$1: nothing on stderr"; }
 
-lib webrtc_mode ipt_wait webrtc_stun_match webrtc_probe webrtc_fail _rtc_add _rtc_refused webrtc_chain_build \
+lib webrtc_mode ipt_wait chain_ipt webrtc_stun_match webrtc_probe webrtc_fail _rtc_add _rtc_refused webrtc_chain_build \
     webrtc_gap webrtc_jump webrtc_live_mode webrtc_chain_drop webrtc_v6_sync webrtc_v6_follow_xray webrtc_v6_drop \
     setup_ipv6_block emit_geo_rules _xray_prio_geo blk_prio_rules setup_xray_priority cleanup_xray_priority ipt_drain chain_state_sig diag_webrtc
 # The probe also tries the firmware's own programs by absolute path. Point it at the doubles
@@ -164,7 +164,7 @@ assert_has "$R" 'build rc=0 mode=[] retry=0 state=[none]' 'off: nothing installe
 assert_has "$R" 'calls=0' 'off: not a single iptables call'
 for _w in 'off = unset' 'vpn differs' 'block differs' 'follows the tunnel address'; do assert_has "$R" "sig: $_w" 'chain fingerprint'; done
 # И с версиями, где этой настройки не было: у тех, кто её не включал, не меняется ничего.
-assert_has "$R" 'sig text: v1|vpn_geo|192.168.1.0/24||1.2.3.4|0x100|300|AWG geo|1|vpn|G|ok|exc' 'off: nothing about the option in the fingerprint'
+assert_has "$R" 'sig text: v2|vpn_geo|192.168.1.0/24||1.2.3.4|0x100|300|AWG geo|1|vpn|G|ok|exc' 'off: nothing about the option in the fingerprint'
 assert_eq "${R#*--- AWG
 }" "-s 192.168.1.20 -m set --match-set X dst -j RETURN
 -s 192.168.1.20 -m set --match-set G dst -j MARK --set-mark 0x100
@@ -205,6 +205,7 @@ echo '--- block exclude'; rules AWG
 iptables -t mangle -F AWG; GMODE=vpn; emit_geo_rules 1 -s 192.168.1.20
 echo '--- block include'; rules AWG
 DEFPOL=direct; build >/dev/null; echo '--- direct default'; rules AWG_RTC
+echo '192.168.1.0/24,home, vpn_geo_2,' >> "$CLIENTS_FILE"; build >/dev/null; echo '--- direct default and a network with Geo'; rules AWG_RTC
 DEFPOL=vpn_geo; HAVE_EXC=0; iptables -t mangle -F AWG; emit_geo_rules 1
 echo '--- no exceptions'; rules AWG
 echo '--- end'
@@ -255,6 +256,8 @@ assert_eq "$(part 'block include')" "-s 192.168.1.20 -m set --match-set X dst -j
 -s 192.168.1.20 -m set --match-set G dst -j MARK --set-mark 0x100
 -s 192.168.1.20 -j RETURN" 'block: before the list, so listed STUN servers are blocked as well'
 assert_not "$(part 'direct default')" '-s 192.168' 'no device exemptions without a Geo default policy'
+assert_eq "$(part 'direct default and a network with Geo' | grep -- '-s ')" "-s 192.168.1.10 -j RETURN
+-s 192.168.1.11 -j RETURN" 'a Geo row for a whole network: the devices in it that are no Geo devices stay out of it'
 assert_eq "$(part 'no exceptions')" "-p udp -j AWG_RTC
 $TCPJ
 -m set --match-set G dst -j MARK --set-mark 0x100" 'a policy without exceptions'
@@ -610,12 +613,12 @@ assert_eq "$(part 'vpn exclude')$(part 'off exclude')" '' 'vpn: such a policy is
 assert_eq "$(grep 'exclude-mode' "$TEST_TMP/result" | sed 's/.*(//')" 'its traffic keeps using Xray, except STUN: it is dropped)
 its traffic keeps using Xray, STUN included)
 its traffic keeps using Xray)' 'and the journal says which'
-# Под --ctrepldst подходят и ОТВЕТЫ, пришедшие из туннеля. Метка увела бы их в таблицу 300, где нет
-# дороги к гостевым сетям, и звонок оттуда бы оглох. Поэтому первое правило обеих цепочек —
+# Под --ctrepldst подходят и ОТВЕТЫ, пришедшие из туннеля. Метка увела бы их в таблицу 300, где дороги
+# назад может и не быть, и звонок оттуда бы оглох. Поэтому первое правило обеих цепочек —
 # «адресовано самому роутеру».
 for _w in 'setup_firewall AWG_CHAIN' 'setup_xray_priority AWG_PRIO_CHAIN'; do
-    assert_eq "$(extract "${_w% *}" | grep -F -- "-A \"\$${_w#* }\" " | sed -n '1s/^ *//p')" \
-        "iptables -t mangle -A \"\$${_w#* }\" -m addrtype --dst-type LOCAL -j RETURN" "${_w% *}: the first rule"
+    assert_eq "$(extract "${_w% *}" | grep -F -- "-A \"\$${_w#* }\" " | sed -n '1s/^ *//; 1s/^chain_ipt //; 1s/^iptables -t mangle //; 1p')" \
+        "-A \"\$${_w#* }\" -m addrtype --dst-type LOCAL -j RETURN" "${_w% *}: the first rule"
 done
 # Xray that starts or stops after us is noticed by the watchdog, and the IPv6 half depends on it too:
 # the last part of do_watchdog, run on its own.
@@ -756,12 +759,12 @@ before setup_firewall 'webrtc_chain_build "$default_policy"' '-F "$AWG_CHAIN"'
 before setup_firewall 'webrtc_chain_build "$default_policy"' 'emit_geo_rules '
 before setup_firewall 'setup_xray_priority' 'if [ "$_chain_dirty" = 1 ] && [ -z "$AWG_RTC_MODE" ]; then webrtc_chain_drop; fi'
 before setup_firewall 'setup_xray_priority' 'setup_ipv6_block'
-assert_has "$(extract setup_firewall)" '[ "$AWG_RTC_RETRY" = 1 ] || printf '"'%s'"' "$_chain_sig" > "$CHAIN_SIG_FILE"' 'an unfinished chain is not taken for finished'
+assert_has "$(extract setup_firewall)" 'elif [ "$AWG_RTC_RETRY" != 1 ]; then printf '"'%s'"' "$_chain_sig" > "$CHAIN_SIG_FILE"; fi' 'an unfinished chain is not taken for finished'
 before cleanup_firewall 'cleanup_xray_priority' 'webrtc_chain_drop'
 before cleanup_firewall 'webrtc_chain_drop' 'rm -f "$RTC_STATE"'
 before do_diag 'diag_marks' 'diag_webrtc'
 
-lib webrtc_mode ipt_wait webrtc_stun_match webrtc_probe webrtc_fail webrtc_gap _rtc_add _rtc_refused webrtc_chain_build webrtc_jump \
+lib webrtc_mode ipt_wait chain_ipt webrtc_stun_match webrtc_probe webrtc_fail webrtc_gap _rtc_add _rtc_refused webrtc_chain_build webrtc_jump \
     webrtc_live_mode emit_geo_rules setup_ipv6_block cleanup_ipv6_block analyze_flows analyze_loop blk_covers
 sed -e 's#"/usr/sbin/$_tool" "/sbin/$_tool"##g' -e 's#/proc/net/nf_conntrack#$TEST_TMP/conntrack#g' "$TEST_TMP/lib.sh" > "$TEST_TMP/lib2.sh"
 { cat "$TEST_TMP/lib2.sh"; printf 'summary(){\n'; extract setup_firewall | sed -n '/^    case "${AWG_RTC_MODE}:/,/^    esac/p'; echo '}'; } > "$TEST_TMP/lib.sh"

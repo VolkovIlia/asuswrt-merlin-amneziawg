@@ -178,6 +178,8 @@ In Device Rules every device gets a policy:
 | **VPN: \<geo policy name\>** | Routing by the chosen geo policy (see below). There are as many of these entries as geo policies you created |
 | **Direct** | The device bypasses the VPN |
 
+Instead of the address of a device you can enter a whole subnet, for example `192.168.101.0/24` for the guest network (for "VPN: all traffic" and "Direct" since version 1.5.35). If a device of that subnet has a row of its own, that one counts.
+
 ### Geo policies (tabs)
 
 There can be several geo policies (up to 8) — they live in **tabs** (the "+ Add geo policy" button). Each tab has its own independent source set: **GeoIP**, **GeoSite**, **GeoCustom** (own domains/IPs/files/URLs) and **Geo Antifilter**. Which device uses which policy is chosen in Device Rules.
@@ -240,7 +242,7 @@ A list by link may also be a hosts file, a dnsmasq list or an AdBlock / AdGuard 
 
 ### Traffic analysis
 
-Open the analysis with the icon next to a device in Device Rules, press "Start" and open the site or the app on that device. The table fills with the names the device asks for (the DNS tag) and with its connections; next to each stands where it goes and who owns the address.
+Open the analysis with the icon next to a device in Device Rules, press "Start" and open the site or the app on that device. The table fills with the names the device asks for (the DNS tag) and with its connections; next to each stands where it goes and who owns the address. "No DNS answer" and "No address" (there is no such name) mean that the site opens neither through the VPN nor past it.
 
 Tick the rows you need, choose a geo policy and press a button. The addon works out from the policy's mode which list the entry belongs to:
 
@@ -504,9 +506,9 @@ A: Check the banners on the server page. Common causes: the client tunnel is not
 A: Yes. Verified live on a GT-AX6000 with Adaptive QoS (Trend Micro): to QoS the whole tunnel is a single encrypted UDP flow from the router, classified and shaped as one unit (the bwdpi mark appears right on the tunnel's conntrack entry), and tunnel throughput didn't change with QoS on (22.7 → 22.2 MB/s — within noise). Toggling QoS restarts the firewall — the addon's rules are re-applied automatically (the firewall-start hook), the tunnel doesn't drop.
 
 Honest limitations:
-- **per-app and per-device QoS priorities don't apply to traffic inside the tunnel** — QoS can't see that it's YouTube from the TV in there; that's a property of any router VPN, not of the addon. Prioritizing/limiting the tunnel as a whole works; direct devices classify as usual;
+- **per-app and per-device QoS priorities don't apply to traffic inside the tunnel** — QoS can't see that it's YouTube from the TV in there; that's a property of any router VPN, not of the addon (for speed limits see below). Prioritizing/limiting the tunnel as a whole works; direct devices classify as usual;
 - on weaker routers mind the combined CPU load: the QoS DPI engine + amneziawg-go's userspace crypto;
-- **Bandwidth Limiter**: if a device has a limit, the firmware takes its traffic before it reaches the addon's rules. Under a Geo policy or the default policy such a device goes past the VPN. Give it «VPN: all traffic» or remove the limit;
+- **Bandwidth Limiter**: since 1.5.35 a speed limit no longer gets in the way of the policies, the device goes where its policy says (before that it went past the VPN unless it had «VPN: all traffic»). Past the VPN both limits hold, inside the VPN only the one for downloads: the firmware limits uploads on the WAN interface, where a tunnel is just one encrypted stream. Its own VPN clients behave the same way. If a device uploads a lot (torrents, backups), limit the upload in the program itself or set the device to «Direct»;
 - with the other QoS types a packet-mark conflict is unlikely (Adaptive on HND platforms marks at the kernel/conntrack level and doesn't sit in iptables ahead of our chain). If geo devices still don't go through the tunnel ten minutes after enabling QoS (by then the addon has put back the rules the firmware erased, since 1.5.34), grab the diagnostics (it shows the AWG chain and counters) and write to the chat.
 
 **Q: `ipset` prints `Warning: Kernel support protocol versions 6-6 while userspace supports protocol versions 6-7`?**
@@ -523,6 +525,13 @@ A: Press «Diagnostics». Since 1.5.30 the report tests the tunnel live (the `li
 - nothing comes back through the tunnel -- the router's setup is not the cause; look at the server or the provider (and try the same config in the provider's own client);
 - small requests pass, full-size packets do not -- lower the profile MTU (1280, for example) and restart the tunnel;
 - everything passes from the router -- the cause is on the device's side: its policy, its own DoH/DoT past the router, IPv6, a DPI-bypass tool or a firewall on the device itself. The per-device counters of marked packets are in the same report, in the routing section.
+
+**Q: Sites open through the VPN, but Russian ones do not, although they go direct?**
+
+A: Look at the option «DNS via tunnel» in the config. With it the router asks the DNS of your VPN for the addresses of all sites, those that go past the VPN included, and for every device at home. The DNS of some VPNs does not answer for Russian names or names other addresses, and that may depend on the country you have chosen. If your lists send such an address into the VPN, the Russian site goes there too, but only from devices with a geo policy. Untick it, press "Apply", then "Stop" and "Start", and reconnect the device to the Wi-Fi.
+- Russian sites open now -- that was it. If sites that go through the VPN stop opening instead, the DNS of your Internet provider fakes their addresses: set another DNS in the WAN settings;
+- you can keep the option if another DNS server is asked for the Russian names: add the line `server=/ru/su/xn--p1ai/77.88.8.8` to `/jffs/configs/dnsmasq.conf.add` and run `service restart_dnsmasq` over SSH;
+- since 1.5.35 "Diagnostics" checks this by itself (section `live probes`, lines `sites past the tunnel`), and the traffic analysis shows for which names DNS gave no answer.
 
 **Q: The site opens through the VPN, yet the service still sees my provider's address. Is that WebRTC?**
 
